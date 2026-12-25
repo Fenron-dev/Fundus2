@@ -6,6 +6,7 @@ import '../../app/fundus_scope.dart';
 import '../../data/media_type.dart';
 import '../../data/work_view.dart';
 import 'work_grid.dart';
+import 'content_results.dart';
 
 /// Searching, on a screen of its own.
 ///
@@ -26,6 +27,7 @@ class SearchScreen extends StatefulWidget {
 class _SearchScreenState extends State<SearchScreen> {
   final _controller = TextEditingController();
   final _focus = FocusNode();
+  bool _contents = false;
 
   @override
   void initState() {
@@ -106,8 +108,31 @@ class _SearchScreenState extends State<SearchScreen> {
             ),
           ),
         ),
+        if (query.isNotEmpty)
+          Padding(
+            padding: EdgeInsets.symmetric(horizontal: stage.gutter),
+            child: Wrap(
+              spacing: FundusSpace.x3,
+              children: [
+                ChoiceChip(
+                  label: const Text('Katalog'),
+                  selected: !_contents,
+                  onSelected: (_) => setState(() => _contents = false),
+                ),
+                ChoiceChip(
+                  label: const Text('Inhalte'),
+                  selected: _contents,
+                  onSelected: (_) => setState(() => _contents = true),
+                ),
+              ],
+            ),
+          ),
         if (query.isEmpty)
           Expanded(child: _Shelves(stage: stage))
+        else if (_contents)
+          Expanded(
+            child: ContentResults(key: ValueKey(query), query: query),
+          )
         else if (hits.isEmpty)
           Expanded(
             child: FundusEmptyState(

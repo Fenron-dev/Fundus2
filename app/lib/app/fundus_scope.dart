@@ -5,6 +5,7 @@ import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show HardwareKeyboard;
 import 'package:fundus_client/fundus_client.dart';
 import 'package:fundus_core/fundus_core.dart';
 import 'package:fundus_design/fundus_design.dart';
@@ -12,6 +13,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../data/library_controller.dart';
+import '../data/vault_backups.dart';
 import '../data/podcast_subscriptions.dart';
 import '../data/remote_player.dart';
 import '../data/tracking_controller.dart';
@@ -234,7 +236,34 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
     settings: settings,
     library: library,
   );
+  late final backups = VaultBackups(settings, library, vaultAccess);
+  Timer? _privacyTimer;
+  DateTime? _privacyDeadline;
+  bool _backgrounded = false;
   int _revision = 0;
+
+  void _privacyActivity() {
+    _privacyTimer?.cancel();
+    _privacyDeadline = null;
+    final minutes = settings.lockAfterMinutes;
+    if (minutes < 0 ||
+        !protection.isUnlocked ||
+        protection.mode == ProtectionMode.off) {
+      return;
+    }
+    if (minutes == 0) {
+      if (_backgrounded) protection.lock();
+      return;
+    }
+    final timeout = Duration(minutes: minutes);
+    _privacyDeadline = DateTime.now().add(timeout);
+    _privacyTimer = Timer(timeout, protection.lock);
+  }
+
+  bool _privacyKey(KeyEvent event) {
+    _privacyActivity();
+    return false;
+  }
 
   AppSettings get settings => widget.settings;
   CaptureSink get captureSink => widget.captureSink;
@@ -265,6 +294,8 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
     settings.addListener(_bump);
     settings.addListener(_syncDeviceName);
     settings.addListener(_restartLibraryScanTimer);
+    backups.start();
+    HardwareKeyboard.instance.addHandler(_privacyKey);
     library.addListener(_bump);
     library.addListener(_offerMetadataConflict);
     player.addListener(_bump);
@@ -292,12 +323,16 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
     sync.onCheckpointsConfirmed = () => unawaited(offline.run());
     photos.addListener(_bump);
     protection.addListener(_applyProtection);
+    _privacyActivity();
     // Der Sperrbildschirm ist nie entsperrt: solange der Schutzmodus an ist,
     // nennt die Mediensitzung ein geschütztes Werk nicht, auch wenn die App
     // gerade geöffnet ist.
     player.isPrivateWork = (work) =>
         protection.mode != ProtectionMode.off && work.summary.isHhh;
     player.browsableWorks = () => library.works;
+    player.mayPlay = (work) =>
+        !_hidesFromLists(work) &&
+        (!player.isLinear || library.workById(work.id) != null);
     host.remoteControl = PlayerRemoteControl(
       player: player,
       library: library,
@@ -312,7 +347,7 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
     library.prepareContentSubscriptions = _prepareContentSubscriptions;
     // A controller may already hold a catalogue before the scope mounts.
     // Apply the initial gate now, not only after the first lock transition.
-    library.refresh();
+    library.applyVisibility();
     library.onHandleRecovered = (vault) {
       player.rebindLibrary(vault);
       reader.rebindLibrary(vault);
@@ -542,6 +577,20 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
+    if (state == AppLifecycleState.resumed) {
+      _backgrounded = false;
+      if (_privacyDeadline != null &&
+          !DateTime.now().isBefore(_privacyDeadline!)) {
+        protection.lock();
+      }
+      _privacyActivity();
+      unawaited(backups.check());
+    } else if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      _backgrounded = true;
+      if (settings.lockAfterMinutes == 0) protection.lock();
+    }
     if (state != AppLifecycleState.resumed) {
       offline.setForeground(false);
       // A backgrounded phone must not wake every 45 seconds just to ask for
@@ -739,6 +788,9 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    backups.dispose();
+    HardwareKeyboard.instance.removeHandler(_privacyKey);
+    _privacyTimer?.cancel();
     usage.detach();
     WidgetsBinding.instance.removeObserver(this);
     _stopCatchingUp();
@@ -805,7 +857,22 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
   /// The gate is applied where works are read, so a change to it means the
   /// lists have to be built again — otherwise unlocking would show nothing
   /// until something else happened to trigger a reload.
+  Future<void> switchProfile(String id) async {
+    if (sync.isBusy || library.isScanning) {
+      throw StateError('Bitte zuerst Scan und Abgleich abschließen.');
+    }
+    reader.close();
+    textReader.close();
+    photos.close();
+    await player.close();
+    await library.library?.flushSidecarWrites();
+    await library.switchProfile(id);
+    _filter = const WorkFilter();
+    navigation.reset(const DashboardRoute());
+  }
+
   void _applyProtection() {
+    _privacyActivity();
     player.privacyChanged();
     library.hides = _hidesFromLists;
     library.includeProtectedTags = protection.isUnlocked;
@@ -813,11 +880,8 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
     if (textReader.work case final work? when _hidesFromLists(work)) {
       textReader.close();
     }
-    if (player.work case final work? when _hidesFromLists(work)) {
-      unawaited(player.close());
-    }
     if (photos.work case final work? when _hidesFromLists(work)) photos.close();
-    library.refresh();
+    library.applyVisibility();
     _offerMetadataConflict();
     _bump();
   }
@@ -1095,6 +1159,33 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
   }
 
   /// Spielt eine Liste ab [startIndex] — der Zeile, die jemand angetippt hat.
+  Future<void> tuneChannel(
+    String name,
+    List<QueueEntry> entries,
+    Duration at,
+  ) async {
+    final vault = library.library;
+    if (vault == null ||
+        entries.isEmpty ||
+        entries.any(
+          (e) => _hidesFromLists(e.work) || library.workById(e.work.id) == null,
+        )) {
+      return;
+    }
+    reader.close();
+    textReader.close();
+    await player.openQueue(
+      vault,
+      entries,
+      name: name,
+      linear: true,
+      startOffset: at,
+    );
+    if (player.work case final work?) {
+      await _fillTheScreen(work, opened: player.failure == null);
+    }
+  }
+
   Future<void> playPlaylist(LibraryPlaylist list, {int startIndex = 0}) async {
     final vault = library.library;
     if (vault == null) return;
@@ -1209,6 +1300,7 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
     String? startAt,
     Duration? at,
     String? chapterId,
+    LibraryBookmark? anchor,
   }) async {
     final vault = library.library;
     if (vault == null || _hidesFromLists(work)) return;
@@ -1226,6 +1318,13 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
       // seconds are different units, so they get different controllers.
       await player.close();
       await reader.open(vault, work, startAt: startAt);
+      if (anchor != null &&
+          reader.failure == null &&
+          reader.work?.id == work.id &&
+          identical(vault, library.library) &&
+          !_hidesFromLists(work)) {
+        await reader.goToBookmark(anchor);
+      }
       if (reader.failure == null) library.refreshWork(work.id);
       await _fillTheScreen(work, opened: reader.failure == null);
       span.done({'via': 'reader'});
@@ -1239,6 +1338,13 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
         startAt: startAt,
         chapterId: chapterId,
       );
+      if (anchor != null &&
+          textReader.failure == null &&
+          textReader.work?.id == work.id &&
+          identical(vault, library.library) &&
+          !_hidesFromLists(work)) {
+        await textReader.goToBookmark(anchor);
+      }
       if (textReader.failure == null) library.refreshWork(work.id);
       await _fillTheScreen(work, opened: textReader.failure == null);
       span.done({'via': 'text'});
@@ -1670,8 +1776,20 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
   }
 
   @override
-  Widget build(BuildContext context) =>
-      _FundusScopeMarker(state: this, revision: _revision, child: widget.child);
+  Widget build(BuildContext context) => _FundusScopeMarker(
+    state: this,
+    revision: _revision,
+    child: Listener(
+      onPointerDown: (_) => _privacyActivity(),
+      onPointerSignal: (_) => _privacyActivity(),
+      child: widget.child,
+    ),
+  );
+  Future<void> setPrivacyTimeout(int minutes) async {
+    if (!protection.canChangeProtection) return;
+    await settings.setLockAfterMinutes(minutes);
+    _privacyActivity();
+  }
 }
 
 class _FundusScopeMarker extends InheritedWidget {

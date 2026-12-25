@@ -113,6 +113,9 @@ class PlaybackController extends ChangeNotifier {
 
   /// Der Name der Liste, die läuft, oder null bei einem einzelnen Werk.
   String? _queueName;
+  bool _linear = false;
+  bool Function(WorkView)? mayPlay;
+  bool get isLinear => _linear;
 
   /// Wo jede einzelne Datei dieses Werks steht — nur dort geführt, wo eine
   /// Datei für sich steht.
@@ -160,7 +163,14 @@ class PlaybackController extends ChangeNotifier {
 
   /// Sagt der Mediensitzung, dass sich die Antwort von [isPrivateWork]
   /// geändert haben kann, etwa weil der Schutzmodus umgestellt wurde.
-  void privacyChanged() => notifyListeners();
+  void privacyChanged() {
+    if ((_work != null && mayPlay?.call(_work!) == false) ||
+        _owners.any((work) => mayPlay?.call(work) == false)) {
+      unawaited(close());
+    } else {
+      notifyListeners();
+    }
+  }
 
   @override
   void notifyListeners() {
@@ -739,6 +749,8 @@ class PlaybackController extends ChangeNotifier {
     String? name,
     int startIndex = 0,
     bool autoplay = true,
+    bool linear = false,
+    Duration? startOffset,
   }) async {
     await _stopWhatIsPlaying();
     final epoch = _pauseEpoch;
@@ -746,6 +758,7 @@ class PlaybackController extends ChangeNotifier {
     _ended = false;
     _resumeTries = 0;
     _library = library;
+    _linear = linear;
     _queueName = name;
     _expanded = autoplay;
     _chrome = true;
@@ -777,7 +790,7 @@ class PlaybackController extends ChangeNotifier {
       _chapters = await library.playbackChapters(_work!.id);
       _buildOrder();
       _attachStreams();
-      await _openCurrent(at: _startOf(_index));
+      await _openCurrent(at: startOffset ?? _startOf(_index));
       if (autoplay && _failure == null && epoch == _pauseEpoch) await _play();
       span.done();
     } on Object catch (error) {
@@ -793,6 +806,7 @@ class PlaybackController extends ChangeNotifier {
   /// Werk. Die Reihenfolge ist der Punkt — den Stand des alten Werks unter
   /// dem neuen Namen zu speichern wäre schlimmer als ihn zu verlieren.
   Future<void> _stopWhatIsPlaying({int? preserveSpeechSessionId}) async {
+    _linear = false;
     _loadEpoch++;
     if (_work == null && _sources.isEmpty) return;
     final preserveSpeechSession =
@@ -869,6 +883,10 @@ class PlaybackController extends ChangeNotifier {
     // Wechselt die Zeile das Werk, gehört der bisherige Stand noch dem alten
     // — geschrieben wird er, bevor das neue übernimmt.
     final owner = ownerAt(_index);
+    if (owner != null && mayPlay?.call(owner) == false) {
+      await close();
+      return;
+    }
     if (owner != null && owner.id != _work?.id) {
       saveProgress();
       _work = owner;
@@ -919,6 +937,10 @@ class PlaybackController extends ChangeNotifier {
     final uri = await source.resolve();
     if (cancelled()) return;
     span.step('resolved');
+    if (owner != null && mayPlay?.call(owner) == false) {
+      await close();
+      return;
+    }
     await _engine.open(uri, start: at, subtitles: source.subtitles);
     span.done();
     if (cancelled()) return;
@@ -1164,6 +1186,14 @@ class PlaybackController extends ChangeNotifier {
   /// What plays after this one, or null when nothing does.
   int? _nextIndex({bool manual = false}) {
     if (_sources.isEmpty) return null;
+    if (_linear) {
+      for (var i = 1; i <= _sources.length; i++) {
+        final next = (_index + i) % _sources.length;
+        final owner = ownerAt(next);
+        if (owner != null && mayPlay?.call(owner) != false) return next;
+      }
+      return null;
+    }
     if (!manual && habits.repeat == RepeatMode.one) return _index;
     final at = _orderPosition;
     if (at + 1 < _order.length) return _order[at + 1];
@@ -1176,7 +1206,7 @@ class PlaybackController extends ChangeNotifier {
 
   /// Builds the playing order for the tracks now loaded.
   void _buildOrder() {
-    if (habits.shuffle) {
+    if (!_linear && habits.shuffle) {
       _drawOrder(startingWith: _index);
     } else {
       _order = [for (var index = 0; index < _sources.length; index++) index];
@@ -1340,7 +1370,7 @@ class PlaybackController extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    if (!showsVideo) {
+    if (_linear || !showsVideo) {
       unawaited(_playIndex(target));
       return;
     }
@@ -1533,6 +1563,7 @@ class PlaybackController extends ChangeNotifier {
   }
 
   Future<void> close() async {
+    _linear = false;
     _loadEpoch++;
     _loadingTrack = false;
     _cancelSpeechCompletion();

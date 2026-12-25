@@ -18,9 +18,6 @@ void main() {
   });
 
   test('unvollständiges CPU-Modell wird vor dem Laden abgewiesen', () async {
-    if (Platform.isMacOS) {
-      return; // Apple benötigt stattdessen ein Core-ML-Bundle.
-    }
     final temp = await Directory.systemTemp.createTemp('fundus-phonon-');
     addTearDown(() => temp.delete(recursive: true));
     await expectLater(

@@ -840,7 +840,7 @@ Future<void> _chooseTextSpeechModel(
             Platform.isAndroid
                 ? '${scope.speechModels.failure ?? 'Es ist noch kein Sprachmodell installiert.'}\n\nMit verbundenem Server lädt Fundus das Modell automatisch. Alternativ kannst du ein vorhandenes CPU-Modell als ZIP importieren.'
                 : Platform.isMacOS
-                ? 'Die Sprachengine ist enthalten. Für die Stimme wird zusätzlich ein passendes Core-ML-Modell benötigt. Wähle dessen lokalen Modellordner. Für Android wird am Server ein separates CPU-Modell eingerichtet.'
+                ? 'Wähle den Ordner eines Phonon-CPU-Modells oder eines Core-ML-Bundles. Für Deutsch eignet sich beispielsweise phonon-40m-de. Android benötigt ein CPU-Modell.'
                 : 'Die Sprachengine ist enthalten. Einmalig fehlt noch das Sprachmodell mit einer Stimme. Du kannst direkt den vorhandenen Phonon-Ordner models/phonon-31m-en wählen oder ihn an einen beliebigen lokalen Speicherort kopieren.\n\nIm gewählten Ordner müssen config.json, tokenizer.json, model.q8.gguf (oder model.safetensors) sowie default-voice.safetensors liegen. Das englische Modell ist für deine Novels geeignet.',
           ),
           actions: [

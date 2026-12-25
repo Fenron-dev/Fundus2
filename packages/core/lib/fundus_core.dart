@@ -37,6 +37,7 @@ export 'src/playback/library_playback.dart';
 export 'src/playback/subtitles.dart';
 export 'src/publication/publication_engine.dart';
 export 'src/publication/epub_package.dart';
+export 'src/publication/text_source.dart';
 export 'src/publication/publication_manifest.dart';
 export 'src/publication/publication_source.dart';
 export 'src/publication/reflow_document.dart';

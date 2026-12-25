@@ -144,6 +144,27 @@ void main() {
     expect(find.text('Darstellung'), findsOneWidget);
   });
 
+  testWidgets('Regelregal auf kleiner Fläche anlegen und öffnen', (
+    tester,
+  ) async {
+    await fillVault(tester);
+    await pumpPhone(tester, route: const SettingsRoute(category: 'entdecken'));
+    await tester.tap(find.text('Regal'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextFormField).first, 'Lieblingsreihen');
+    await tester.tap(find.text('Favoriten').first);
+    await tester.scrollUntilVisible(
+      find.text('Speichern'),
+      150,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Speichern'));
+    await tester.pumpAndSettle();
+    expect(find.text('Regal · Lieblingsreihen'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('die Kacheln passen auf einen schmalen Bildschirm', (
     tester,
   ) async {

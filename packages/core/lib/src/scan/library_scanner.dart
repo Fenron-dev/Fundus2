@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 
 import 'audio_technical_metadata.dart';
 import '../video/video_metadata.dart';
+import '../video/video_duration.dart';
 
 enum ScanEventKind { started, file, skipped, error, completed, cancelled }
 
@@ -19,6 +20,7 @@ final class ScannedFile {
     required this.mimeType,
     this.audioMetadata,
     this.videoEpisode,
+    this.videoLength,
     this.unchanged = false,
   });
 
@@ -31,6 +33,7 @@ final class ScannedFile {
   final String? mimeType;
   final AudioTechnicalMetadata? audioMetadata;
   final VideoEpisodeIdentity? videoEpisode;
+  final Duration? videoLength;
 
   /// The index already holds this file with this size and time.
   ///
@@ -340,6 +343,9 @@ base class LibraryScanner {
           modifiedAt: stat.modified,
           mimeType: _mimeTypes[extension],
           unchanged: known,
+          videoLength: known || !_videoExtensions.contains(extension)
+              ? null
+              : videoDuration(entity),
           videoEpisode: known || !_videoExtensions.contains(extension)
               ? null
               : parseVideoEpisode(name),

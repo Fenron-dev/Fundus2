@@ -55,7 +55,22 @@ add_subdirectory("runner")
 
 # Generated plugin build rules, which manage building the plugins and adding
 # them to the application.
-include(flutter/generated_plugins.cmake)
+# Substitute only the Windows native download step. Fail closed if Flutter
+# changes how the generated registration loop includes its plugins.
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/flutter/generated_plugins.cmake" plugins)
+set(original [=[add_subdirectory(flutter/ephemeral/.plugin_symlinks/${plugin}/windows plugins/${plugin})]=])
+string(REPLACE "${original}" [=[
+  if(plugin STREQUAL "media_kit_libs_windows_video")
+    add_subdirectory(media_runtime plugins/${plugin})
+  else()
+    add_subdirectory(flutter/ephemeral/.plugin_symlinks/${plugin}/windows plugins/${plugin})
+  endif()
+]=] pinned_plugins "${plugins}")
+if(pinned_plugins STREQUAL plugins)
+  message(FATAL_ERROR "Review generated Flutter plugin integration before building.")
+endif()
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/fundus_plugins.cmake" "${pinned_plugins}")
+include("${CMAKE_CURRENT_BINARY_DIR}/fundus_plugins.cmake")
 
 # local_auth_windows 2.0.x still uses cppwinrt's experimental coroutine
 # adapter. Visual Studio 18 turns that deprecation into a hard error; keep the

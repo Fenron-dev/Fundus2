@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'package:fundus/data/discovery.dart';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -409,6 +410,39 @@ void main() {
       expect(plan.bytesToDownload, 1024);
       expect(downloads.jobs, isEmpty);
       expect(library.library!.loadProgress(theWork().id), isNull);
+    },
+  );
+
+  test(
+    'favourite shelf follows membership and budgets without downloading in preview',
+    () async {
+      final controller = await smart();
+      final vault = library.library!;
+      final id = theWork().id;
+      final rule = Programme(GroupKind.shelf)
+        ..favourite = true
+        ..unfinished = true;
+      await Discovery(settings, vault).save(rule);
+      await settings.setOfflineRules(vault.manifest.libraryId, [
+        OfflineRule(
+          scope: OfflineRuleScope.shelf,
+          targetId: 'smart/${rule.id}',
+          nextFiles: 3,
+        ),
+      ]);
+      expect((await controller.preview()).files, isEmpty);
+      vault.setFavourite(workId: id, favourite: true);
+      library.refreshWork(id);
+      final plan = await controller.preview(
+        policyOverride: const OfflinePolicy(
+          enabled: true,
+          storageBudgetBytes: 1024,
+        ),
+      );
+      expect(plan.files, hasLength(1));
+      expect(plan.bytesToDownload, 1024);
+      expect(downloads.jobs, isEmpty);
+      expect(await controller.cleanupPreview(controller.rules), isEmpty);
     },
   );
 

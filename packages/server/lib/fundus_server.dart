@@ -180,6 +180,60 @@ final class FundusLibraryRegistry {
   }
 }
 
+/// Local counters for authenticated requests. Never retain URLs, tokens or titles.
+final class ServerActivity {
+  int activeTransfers = 0, bytesServed = 0, errors = 0, requests = 0;
+  DateTime? lastSyncRequest;
+  final Map<String, DateTime> _seen = {};
+  final Map<String, int> _streaming = {};
+  bool active(String id) =>
+      (_streaming[id] ?? 0) > 0 ||
+      (_seen[id] != null &&
+          DateTime.now().difference(_seen[id]!) < const Duration(minutes: 2));
+
+  Handler observe(Handler inner) => (request) async {
+    final device = request.context['fundus_device_id'] as String?;
+    final now = DateTime.now();
+    if (device != null) _seen[device] = now;
+    final resource = FundusServerHandler._resourceType(
+      request.url.pathSegments,
+    );
+    requests++;
+    final response = await inner(request);
+    if (response.statusCode >= 400) {
+      errors++;
+      return response;
+    }
+    if (resource == 'progress' || resource == 'annotations') {
+      lastSyncRequest = now;
+    }
+    if (request.method != 'GET' ||
+        !{'content', 'comic_pages'}.contains(resource)) {
+      return response;
+    }
+    Stream<List<int>> count() async* {
+      activeTransfers++;
+      if (device != null) {
+        _streaming.update(device, (n) => n + 1, ifAbsent: () => 1);
+      }
+      try {
+        await for (final bytes in response.read()) {
+          bytesServed += bytes.length;
+          yield bytes;
+        }
+      } finally {
+        activeTransfers--;
+        if (device != null) {
+          _streaming.update(device, (n) => n - 1);
+          _seen[device] = DateTime.now();
+        }
+      }
+    }
+
+    return response.change(body: count());
+  };
+}
+
 final class FundusServerRequestEvent {
   const FundusServerRequestEvent({
     required this.method,
@@ -225,6 +279,7 @@ final class FundusServerHandler {
     FundusLibraryRegistry? registry,
     this.pairingAuthority,
     this.requestObserver,
+    this.activity,
     this.onLibraryUnusable,
     this.speechModelDirectory,
     this.remoteControl,
@@ -239,6 +294,7 @@ final class FundusServerHandler {
   final FundusLibraryRegistry registry;
   final FundusPairingAuthority? pairingAuthority;
   final FundusServerRequestObserver? requestObserver;
+  final ServerActivity? activity;
   final String? Function()? speechModelDirectory;
   final SharedSpeechModel _speechModel = SharedSpeechModel();
 
@@ -341,6 +397,7 @@ final class FundusServerHandler {
         .addMiddleware(_compression())
         .addMiddleware(_requestDiagnostics())
         .addMiddleware(_authentication())
+        .addMiddleware((inner) => activity?.observe(inner) ?? inner)
         .addMiddleware(_jsonErrors())
         .addHandler(router.call);
   }
@@ -1458,6 +1515,25 @@ final class FundusServerHandler {
   Response _progressChanges(Request request, String libraryId) {
     final entry = registry.lookup(libraryId);
     if (entry == null) return _notFound('library_not_found');
+    final cursor = request.url.queryParameters['after_revision'];
+    if (cursor != null) {
+      final after = int.tryParse(cursor);
+      if (after == null || after < 0) return _badRequest('invalid_cursor');
+      final rows = entry.library.progressPage(after);
+      return _json({
+        'library_id': libraryId,
+        'next_revision': rows.isEmpty ? after : rows.last.cursor,
+        'changed': [
+          for (final row in rows)
+            if (_canViewWorkId(request, entry, row.workId))
+              {
+                'work_id': row.workId,
+                'updated_at': row.updatedAt.toUtc().toIso8601String(),
+                'cursor': row.cursor,
+              },
+        ],
+      });
+    }
     final raw = request.url.queryParameters['since'];
     DateTime? since;
     if (raw != null && raw.trim().isNotEmpty) {
@@ -1527,7 +1603,18 @@ final class FundusServerHandler {
     if (markdown is! String || markdown.trim().isEmpty) {
       return _badRequest('invalid_note');
     }
-    final annotations = await entry.library.saveWorkNote(workId, markdown);
+    final noteId = decoded?['id'];
+    final created = _annotationDate(decoded?['created_at']);
+    if (noteId != null &&
+        (noteId is! String || !FundusId.isSafe(noteId) || created == null)) {
+      return _badRequest('invalid_note_identity');
+    }
+    final annotations = await entry.library.saveWorkNote(
+      workId,
+      markdown,
+      id: noteId as String?,
+      createdAt: created,
+    );
     return _json(_annotationsJson(request, entry, annotations));
   }
 
@@ -1565,6 +1652,16 @@ final class FundusServerHandler {
     return _json(_annotationsJson(request, entry, annotations));
   }
 
+  DateTime? _annotationDate(Object? value) {
+    if (value is! String) return null;
+    final date = DateTime.tryParse(value)?.toUtc();
+    if (date == null ||
+        date.isAfter(DateTime.now().toUtc().add(const Duration(minutes: 1)))) {
+      return null;
+    }
+    return date;
+  }
+
   Future<Response> _saveRating(
     Request request,
     String libraryId,
@@ -1592,6 +1689,7 @@ final class FundusServerHandler {
       workId: workId,
       fileId: fileId is String ? fileId : null,
       value: value.toInt(),
+      updatedAt: _annotationDate(decoded?['updated_at']),
     );
     return _json(_annotationsJson(request, entry, annotations));
   }
@@ -1610,7 +1708,12 @@ final class FundusServerHandler {
       return _notFound('work_not_found');
     }
     final fileId = request.url.queryParameters['file_id'];
+    if (fileId != null &&
+        !entry.tracksFor(workId).any((track) => track.fileId == fileId)) {
+      return _badRequest('file_not_in_work');
+    }
     final annotations = await entry.library.deleteRating(
+      updatedAt: _annotationDate(request.url.queryParameters['updated_at']),
       workId: workId,
       fileId: fileId is String ? fileId : null,
     );
@@ -1787,6 +1890,14 @@ final class FundusServerHandler {
           'created_at': highlight.createdAt.toUtc().toIso8601String(),
         },
     ],
+    'note_ids': true,
+    'rating_deletions': [
+      for (final deletion in annotations.deletedRatings.entries)
+        {
+          'file_id': deletion.key.isEmpty ? null : deletion.key,
+          'updated_at': deletion.value.toUtc().toIso8601String(),
+        },
+    ],
     'ratings': [
       for (final rating in annotations.ratings)
         {
@@ -1882,6 +1993,11 @@ final class FundusServerHandler {
     final decoded = await _readJson(request);
     if (decoded == null) {
       return _badRequest('invalid_progress');
+    }
+    final expected = decoded['expected_revision'];
+    if (expected != null &&
+        (entry.library.loadProgress(workId)?.revision ?? 0) != expected) {
+      return _json({'error': 'progress_changed'}, statusCode: 409);
     }
     final fileId = decoded['file_id'];
     final seconds = decoded['position_seconds'];

@@ -8,6 +8,7 @@ import 'package:path/path.dart' as p;
 import '../app/app_settings.dart';
 import '../app/offline_conditions.dart';
 import 'download_controller.dart';
+import 'discovery.dart';
 import 'library_controller.dart';
 
 /// Resolves opt-in rules through the same visible local catalogue and feeds
@@ -226,6 +227,23 @@ class OfflineController extends ChangeNotifier {
     for (final rule in selectedRules.where(
       (rule) => rule.scope == OfflineRuleScope.shelf,
     )) {
+      if (rule.targetId.startsWith('smart/')) {
+        final group = Discovery(settings, vault).groups
+            .where(
+              (g) =>
+                  g.kind == GroupKind.shelf && 'smart/${g.id}' == rule.targetId,
+            )
+            .firstOrNull;
+        if (group == null) continue;
+        final works = group.resolve(
+          visible.values.toList(),
+          shelves.values.toList(),
+        );
+        for (final work in works) {
+          counts.putIfAbsent(work.id, () => rule.nextFiles);
+        }
+        continue;
+      }
       final shelf = shelves[rule.targetId];
       if (shelf == null) continue;
       for (final work in LibraryWorkSearch.apply(
@@ -238,10 +256,29 @@ class OfflineController extends ChangeNotifier {
     return counts;
   }
 
-  Future<void> _cleanup(FundusLibrary vault) async {
-    if (vault.isReadOnly || !settings.offlinePolicy.removeConsumed) return;
+  Future<List<OfflinePlannedFile>> cleanupPreview(
+    List<OfflineRule> selection,
+  ) async {
+    final vault = library.library;
+    final preview = <OfflinePlannedFile>[];
+    if (vault != null) {
+      await _cleanup(vault, preview: preview, selection: selection);
+    }
+    return preview;
+  }
+
+  Future<void> _cleanup(
+    FundusLibrary vault, {
+    List<OfflinePlannedFile>? preview,
+    List<OfflineRule>? selection,
+  }) async {
+    if (!vault.isPrimaryProfile ||
+        vault.isReadOnly ||
+        (preview == null && !settings.offlinePolicy.removeConsumed)) {
+      return;
+    }
     final revision = _configurationRevision;
-    final counts = await _selectedCounts(vault, rules);
+    final counts = await _selectedCounts(vault, selection ?? rules);
     final receipts = settings.offlineCheckpointReceipts;
     final sources = {
       for (final source in vault.listSources()) source.id: source,
@@ -251,8 +288,9 @@ class OfflineController extends ChangeNotifier {
           !_foreground ||
           _disposed ||
           revision != _configurationRevision ||
-          !settings.offlinePolicy.enabled ||
-          !settings.offlinePolicy.removeConsumed) {
+          (preview == null &&
+              (!settings.offlinePolicy.enabled ||
+                  !settings.offlinePolicy.removeConsumed))) {
         return;
       }
       if (inUseWorkIds?.call().contains(entry.key) ?? false) continue;
@@ -296,6 +334,14 @@ class OfflineController extends ChangeNotifier {
         inUse: downloads.queuedFileIds,
       );
       if (candidates.isEmpty) continue;
+      if (preview != null) {
+        for (final track in vault.playbackTracks(entry.key)) {
+          if (candidates.contains(track.fileId)) {
+            preview.add(OfflinePlannedFile(workId: entry.key, track: track));
+          }
+        }
+        continue;
+      }
       await downloads.removeFiles(
         entry.key,
         only: candidates,

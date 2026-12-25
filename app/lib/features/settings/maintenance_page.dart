@@ -12,6 +12,10 @@ import '../../app/fundus_log.dart';
 import '../../app/fundus_scope.dart';
 import '../../data/media_type.dart';
 import 'settings_shell.dart';
+import 'operations_cards.dart';
+import 'library_check.dart';
+
+part 'backup_settings.dart';
 
 /// Die Wartungsseite: was da ist, was gerade läuft, was zu tun wäre.
 ///
@@ -103,6 +107,8 @@ class _MaintenancePageState extends State<MaintenancePage> {
           'Was der Bestand belegt, was gerade läuft und was sich aufräumen '
           'lässt. Persönliche Daten vor dem Aufräumen sichern.',
       children: [
+        const ServerOverview(),
+        if (vault != null) LibraryCheck(key: ObjectKey(vault)),
         _Situation(warnings: loud.length, entries: recent.length),
         _Stock(
           groups: _stock,
@@ -125,6 +131,7 @@ class _MaintenancePageState extends State<MaintenancePage> {
           onBackup: _backup,
           onRestore: _restore,
         ),
+        if (vault != null) _BackupSettings(key: ValueKey(vault), vault: vault),
         _Journal(entries: recent, loud: loud),
       ],
     );
@@ -212,6 +219,9 @@ class _MaintenancePageState extends State<MaintenancePage> {
   Future<void> _backup() async {
     final vault = FundusScope.of(context).library.library;
     if (vault == null) return;
+    final backups = FundusScope.of(context).backups;
+    final password = await _passwordDialog(context);
+    if (password == null || !mounted) return;
     final stamp = DateTime.now().toIso8601String().substring(0, 10);
     final target = await FilePicker.saveFile(
       dialogTitle:
@@ -221,9 +231,16 @@ class _MaintenancePageState extends State<MaintenancePage> {
     if (target == null || !mounted) return;
     setState(() => _working = true);
     try {
-      await vault.backupTo(File(target));
+      await backups.manual(
+        vault,
+        File(target),
+        password: password.isEmpty ? null : password,
+      );
       if (!mounted) return;
-      setState(() => _message = 'Katalog gesichert: ${p.basename(target)}');
+      setState(
+        () =>
+            _message = 'Sicherung erstellt und geprüft: ${p.basename(target)}',
+      );
     } on Object catch (error) {
       if (!mounted) return;
       setState(() => _message = 'Ging nicht: $error');
@@ -238,6 +255,8 @@ class _MaintenancePageState extends State<MaintenancePage> {
     );
     final file = picked?.files.single.path;
     if (file == null || !mounted) return;
+    final password = await _passwordDialog(context, restore: true);
+    if (password == null || !mounted) return;
     final parent = await FilePicker.getDirectoryPath(
       dialogTitle: 'Zielordner wählen – es wird ein neuer Unterordner angelegt',
     );
@@ -247,6 +266,7 @@ class _MaintenancePageState extends State<MaintenancePage> {
       final restored = await FundusLibrary.restoreBackup(
         File(file),
         Directory(parent),
+        password: password.isEmpty ? null : password,
       );
       if (mounted) {
         setState(
@@ -258,7 +278,7 @@ class _MaintenancePageState extends State<MaintenancePage> {
       if (mounted) {
         setState(
           () => _message =
-              'Sicherung konnte nicht wiederhergestellt werden. Die bestehenden Bibliotheken sind unverändert.',
+              'Sicherung oder Passwort prüfen. Wiederherstellung fehlgeschlagen. Die bestehenden Bibliotheken sind unverändert.',
         );
       }
     } finally {
@@ -683,7 +703,7 @@ class _Tasks extends StatelessWidget {
           Text('Aufgaben', style: theme.textTheme.titleMedium),
           const SizedBox(height: FundusSpace.x2),
           Text(
-            'Keine davon läuft von selbst, und keine ist eilig.',
+            'Die folgenden Aufgaben starten auf Wunsch.',
             style: theme.textTheme.bodyMedium?.copyWith(
               color: tokens.textMuted,
             ),

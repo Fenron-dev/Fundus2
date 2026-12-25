@@ -5,6 +5,8 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:fundus_design/fundus_design.dart';
 
+import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
 import '../../app/app_navigation.dart';
 import '../../app/file_manager.dart';
 import '../../app/fundus_scope.dart';
@@ -87,7 +89,14 @@ class VaultScreen extends StatelessWidget {
                   FilledButton.icon(
                     onPressed: () => _pick(context, createIfMissing: false),
                     icon: Icon(FundusIcons.folder, size: FundusIcons.sizeSm),
-                    label: const Text('Bibliothek öffnen'),
+                    label: Text(
+                      Platform.isAndroid &&
+                              !const bool.fromEnvironment(
+                                'FUNDUS_DIRECT_STORAGE',
+                              )
+                          ? 'Ordner importieren'
+                          : 'Bibliothek öffnen',
+                    ),
                   ),
                   OutlinedButton.icon(
                     onPressed: () => _pick(context, createIfMissing: true),
@@ -99,6 +108,10 @@ class VaultScreen extends StatelessWidget {
                   ),
                 ],
               ),
+              if (Platform.isAndroid)
+                const Text(
+                  'Streaming und Offline-Downloads benötigen keine allgemeine Dateifreigabe. Für direkten Zugriff auf eine vorhandene Bibliothek ist die Direktversion erforderlich.',
+                ),
               if (scope.settings.peers.isNotEmpty) ...[
                 const SizedBox(height: FundusSpace.x10),
                 Text('GEKOPPELTE GERÄTE', style: theme.textTheme.labelSmall),
@@ -143,6 +156,65 @@ class VaultScreen extends StatelessWidget {
     );
   }
 
+  Future<void> _import(BuildContext context, {required bool empty}) async {
+    final scope = FundusScope.of(context);
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      String? selected;
+      if (empty) {
+        selected = (await (await getApplicationSupportDirectory()).createTemp(
+          'Bibliothek-',
+        )).path;
+      } else {
+        final ok = await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: const Text('Ordner in die App kopieren'),
+            content: const Text(
+              'Fundus kopiert einmalig den gesamten gewählten Bibliotheksordner in den App-Speicher. Das Original bleibt unverändert. Bitte genügend Speicher einplanen und die Kopie vor einer Deinstallation sichern.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('Abbrechen'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: const Text('Ordner wählen'),
+              ),
+            ],
+          ),
+        );
+        if (ok != true || !context.mounted) return;
+        messenger.showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Fundus kopiert den gewählten Ordner. Bitte die App geöffnet lassen.',
+            ),
+          ),
+        );
+        selected = await const MethodChannel(
+          'dev.fundus/android_storage_access',
+        ).invokeMethod<String>('importTree');
+      }
+      if (selected == null || !scope.mounted) return;
+      await _open(scope, selected, createIfMissing: true, fromDialog: true);
+      if (!empty && scope.library.isOpen && !scope.library.isScanning) {
+        await scope.library.scan();
+      }
+    } on Object {
+      if (context.mounted) {
+        messenger.showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Import fehlgeschlagen. Bitte Leserechte und freien Speicher prüfen.',
+            ),
+          ),
+        );
+      }
+    }
+  }
+
   Future<void> _pick(
     BuildContext context, {
     required bool createIfMissing,
@@ -150,6 +222,11 @@ class VaultScreen extends StatelessWidget {
     final scope = FundusScope.of(context);
     final messenger = ScaffoldMessenger.of(context);
 
+    if (Platform.isAndroid &&
+        !const bool.fromEnvironment('FUNDUS_DIRECT_STORAGE')) {
+      await _import(context, empty: createIfMissing);
+      return;
+    }
     // Auf Android muss der Zugriff auf die Dateien erst erteilt werden. Ohne
     // ihn liefert die Auswahl einen Ordner, den niemand lesen kann — und die
     // Bibliothek bliebe ohne Erklärung leer.

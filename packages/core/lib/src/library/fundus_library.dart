@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:archive/archive_io.dart';
@@ -49,6 +50,12 @@ import '../scan/background_scan.dart';
 import '../scan/library_scanner.dart';
 import '../search/library_work_query.dart';
 import 'work_annotations.dart';
+
+import '../publication/text_source.dart';
+import '../video/video_duration.dart';
+
+part 'vault_backup.dart';
+part 'library_inspection.dart';
 
 enum LibraryIndexPhase { scanning, importing, completed, cancelled }
 
@@ -107,6 +114,45 @@ final class FundusLibrary {
     required FundusDatabase database,
   }) : _configuration = configuration,
        _database = database;
+
+  String get profileId => _database.profileId;
+  bool get isPrimaryProfile => profileId == 'default';
+
+  File get _profilesFile => File(p.join(root.path, '_fundus', 'profiles.json'));
+  Future<Map<String, String>> profiles() async {
+    final names = {'default': 'Standard'};
+    if (await _profilesFile.exists()) {
+      final raw = jsonDecode(await _profilesFile.readAsString()) as Map;
+      for (final entry in raw.entries) {
+        if (entry.key is String &&
+            FundusId.isSafe(entry.key as String) &&
+            entry.value is String) {
+          names[entry.key as String] = entry.value as String;
+        }
+      }
+    }
+    return names;
+  }
+
+  Future<String> saveProfile(String name, {String? id}) async {
+    _ensureWritable();
+    final names = await profiles();
+    final key = id ?? FundusId.generate();
+    final label = name.trim();
+    if (label.isEmpty ||
+        label.length > 48 ||
+        (id != null && !names.containsKey(id)) ||
+        names.entries.any(
+          (e) => e.key != key && e.value.toLowerCase() == label.toLowerCase(),
+        )) {
+      throw const FormatException(
+        'Bitte einen eindeutigen Namen mit 1 bis 48 Zeichen wählen.',
+      );
+    }
+    names[key] = label;
+    await _writeSidecar(_profilesFile, jsonEncode(names));
+    return key;
+  }
 
   /// Sidecar writes run one after another.
   ///
@@ -667,6 +713,36 @@ final class FundusLibrary {
 
   Future<bool> probeHealth({Duration timeout = const Duration(seconds: 3)}) =>
       FundusDatabase.probeFile(_databaseFile(root), timeout: timeout);
+  bool hasSourceWorks(String id) => _database.hasSourceWorks(id);
+
+  Future<RemoteMirrorReport> applyCatalogue({
+    required String sourceId,
+    required List<RemoteWorkRecord> works,
+    Set<String>? keepIds,
+  }) async {
+    _ensureWritable();
+    final path = _databaseFile(root).path;
+    final result = await Isolate.run(() {
+      final db = FundusDatabase.openFile(File(path));
+      try {
+        return db.mirrorRemoteCatalogue(
+          sourceId: sourceId,
+          works: works,
+          keepIds: keepIds,
+        );
+      } finally {
+        db.close();
+      }
+    });
+    if (_closed) throw StateError('Bibliothek gewechselt.');
+    for (final work in works) {
+      if (work.properties.isNotEmpty) {
+        importWorkProperties(work.id, work.properties);
+      }
+    }
+    return result;
+  }
+
   List<String> missingRemoteCovers(String sourceId) =>
       _database.missingRemoteCovers(sourceId);
   bool remoteCoverStateUnknown(String sourceId) =>
@@ -700,7 +776,10 @@ final class FundusLibrary {
     return library;
   }
 
-  static Future<FundusLibrary> open(Directory root) async {
+  static Future<FundusLibrary> open(
+    Directory root, {
+    String profileId = 'default',
+  }) async {
     final manifestFile = _manifestFile(root);
     if (!await manifestFile.exists()) {
       throw FileSystemException(
@@ -724,6 +803,7 @@ final class FundusLibrary {
       database: FundusDatabase.openFile(
         _databaseFile(root),
         readOnly: compatibility.mode == LibraryOpenMode.readOnly,
+        profileId: profileId,
       ),
     );
     if (compatibility.mode == LibraryOpenMode.readWrite) {
@@ -1347,142 +1427,30 @@ final class FundusLibrary {
 
   /// All personal/catalogue data and application pictures, but no media and
   /// no installation secrets. The backup itself contains private information.
-  Future<void> backupTo(File target) async {
+  Future<void> backupTo(File target, {String? password}) async {
     await flushSidecarWrites();
     if (p.isWithin(root.path, target.absolute.path)) {
       throw ArgumentError(
         'Bitte die Sicherung außerhalb des Vaults speichern.',
       );
     }
-    final staging = await Directory.systemTemp.createTemp('fundus-backup-');
-    try {
-      final snapshot = File(p.join(staging.path, 'index.db'));
-      _database.snapshotTo(snapshot.path);
-      final zip = ZipFileEncoder();
-      final packed = File(p.join(staging.path, 'backup.zip'));
-      zip.create(packed.path);
-      try {
-        await zip.addFile(snapshot, '.library/index.db');
-        final roots = <String>{'.library', '_fundus'};
-        for (final work in _database.listWorks(includeMissing: true)) {
-          if (work.sourceId == FundusDatabase.localSourceId) {
-            roots.add(
-              p.relative(
-                _workSidecarDirectory(work.sourcePath).path,
-                from: root.path,
-              ),
-            );
-          }
-        }
-        final added = <String>{'.library/index.db'};
-        for (final relative in roots) {
-          final directory = Directory(p.join(root.path, relative));
-          if (!p.isWithin(root.path, directory.absolute.path) ||
-              !await directory.exists()) {
-            continue;
-          }
-          await for (final entity in directory.list(
-            recursive: true,
-            followLinks: false,
-          )) {
-            if (entity is! File) continue;
-            final name = p
-                .relative(entity.path, from: root.path)
-                .replaceAll('\\', '/');
-            if (!added.add(name) ||
-                name.endsWith('-wal') ||
-                name.endsWith('-shm') ||
-                name.endsWith('.part')) {
-              continue;
-            }
-            await zip.addFile(entity, name);
-          }
-        }
-      } finally {
-        zip.close();
-      }
-      await packed.copy(target.path);
-    } finally {
-      await staging.delete(recursive: true);
-    }
+    final directory = root;
+    await Isolate.run(() => _snapshotBackup(directory, target, password));
   }
 
-  /// Restores into a newly created child directory only. Existing vaults and
-  /// media are never overwritten. Move/copy the original media folders into
-  /// this vault afterwards, retaining their relative paths.
-  static Future<Directory> restoreBackup(File backup, Directory parent) async {
-    final restored = await parent.createTemp('fundus-restored-');
-    InputFileStream? input;
-    try {
-      if (await backup.length() > 2 * 1024 * 1024 * 1024) {
-        throw const FormatException('Die Sicherung ist zu groß.');
-      }
-      input = InputFileStream(backup.path);
-      final archive = ZipDecoder().decodeStream(input, verify: true);
-      if (archive.length > 100000) {
-        throw const FormatException('Die Sicherung enthält zu viele Einträge.');
-      }
-      var size = 0;
-      final names = <String>{};
-      for (final entry in archive) {
-        final name = p.posix.normalize(entry.name.replaceAll('\\', '/'));
-        size += entry.size;
-        final allowed =
-            name.startsWith('.library/') ||
-            name.startsWith('_fundus/') ||
-            name.contains('/_fundus/');
-        if (!allowed ||
-            p.posix.isAbsolute(name) ||
-            name.split('/').contains('..') ||
-            name.contains(':') ||
-            entry.isSymbolicLink ||
-            !names.add(name) ||
-            size > 2 * 1024 * 1024 * 1024) {
-          throw const FormatException(
-            'Die Sicherung enthält ungültige Einträge oder ist zu groß.',
-          );
-        }
-        if (!entry.isFile) continue;
-        final target = File(p.join(restored.path, p.fromUri(name)));
-        if (!p.isWithin(restored.path, target.path)) {
-          throw const FormatException('Ungültiger Sicherungspfad.');
-        }
-        await target.parent.create(recursive: true);
-        final output = OutputFileStream(target.path);
-        try {
-          entry.writeContent(output);
-        } finally {
-          output.close();
-        }
-      }
-      final manifest = await LibraryManifest.read(_manifestFile(restored));
-      if (manifest.compatibility().mode == LibraryOpenMode.incompatible) {
-        throw const FormatException(
-          'Die Sicherung benötigt eine neuere Fundus-Version.',
-        );
-      }
-      final db = sqlite.sqlite3.open(
-        _databaseFile(restored).path,
-        mode: sqlite.OpenMode.readOnly,
-      );
-      try {
-        if (db.userVersion > FundusDatabase.schemaVersion ||
-            db.select('PRAGMA integrity_check').single.values.single != 'ok') {
-          throw const FormatException(
-            'Die gesicherte Datenbank ist beschädigt oder zu neu.',
-          );
-        }
-      } finally {
-        db.close();
-      }
-      return restored;
-    } on Object {
-      await restored.delete(recursive: true);
-      rethrow;
-    } finally {
-      input?.close();
-    }
+  /// Build a clean library exclusively from intentionally selected content.
+  /// No database, annotations, sidecars or machine identity cross this boundary.
+  Future<Directory> shareCopy(Directory parent, Set<String> workIds) {
+    final directory = root;
+    return Isolate.run(() => _shareCopy(directory, parent, workIds));
   }
+
+  /// Restore into a new folder. The worker also validates the SQLite snapshot.
+  static Future<Directory> restoreBackup(
+    File backup,
+    Directory parent, {
+    String? password,
+  }) => Isolate.run(() => _restoreBackup(backup, parent, password));
 
   /// Writes [contents] to [file] so that a reader never sees half of it, and
   /// so that a second writer cannot pull the ground away.
@@ -1526,6 +1494,65 @@ final class FundusLibrary {
     } on YamlException {
       return null;
     }
+  }
+
+  Future<Map<String, int>> profileVotes() =>
+      inspect((reader) => reader._database.votesByWork());
+
+  Future<Map<String, String>> syncDigests() {
+    final path = _databaseFile(root).path;
+    final user = profileId;
+    return Isolate.run(() {
+      final db = FundusDatabase.openFile(
+        File(path),
+        readOnly: true,
+        profileId: user,
+      );
+      try {
+        return db.syncDigests();
+      } finally {
+        db.close();
+      }
+    });
+  }
+
+  Set<String> worksInSources(Set<String> ids, Set<String> sources) =>
+      _database.worksInSources(ids, sources);
+
+  Future<
+    ({
+      List<LibraryWorkSummary> works,
+      Set<String> publicTags,
+      List<LibrarySource> sources,
+    })
+  >
+  catalogueSnapshot() {
+    final path = root.path;
+    final user = profileId;
+    final info = manifest;
+    return Isolate.run(() {
+      final folder = Directory(path);
+      final reader = FundusLibrary._(
+        root: folder,
+        manifest: info,
+        configuration: LibraryConfiguration(),
+        openMode: LibraryOpenMode.readOnly,
+        database: FundusDatabase.openFile(
+          _databaseFile(folder),
+          readOnly: true,
+          profileId: user,
+        ),
+      );
+      try {
+        return (
+          works: reader.listWorks(includeMissing: true),
+          publicTags: reader.listTags().toSet(),
+          sources: reader.listSources(),
+        );
+      } finally {
+        reader.close();
+      }
+    });
   }
 
   List<LibraryWorkSummary> listWorks({bool includeMissing = false}) => _database
@@ -2066,7 +2093,8 @@ final class FundusLibrary {
   LibraryPlaybackProgress? loadProgress(String workId) =>
       _database.loadProgress(workId);
 
-  /// One work as the list would show it — for refreshing a single row.
+  Map<String, String> workTitles(List<String> ids) => _database.workTitles(ids);
+
   /// One work, in the same shape [listWorks] hands them out.
   ///
   /// The absolute-path step is not optional decoration: without it the cover
@@ -2089,10 +2117,10 @@ final class FundusLibrary {
 
   /// The position from elsewhere that is waiting to be answered, if any.
   LibraryProgressChoice? progressChoice(String workId, {String? userId}) =>
-      _database.progressChoice(workId, userId: userId ?? 'default');
+      _database.progressChoice(workId, userId: userId ?? profileId);
 
   List<String> worksWithProgressChoices({String? userId}) =>
-      _database.worksWithProgressChoices(userId: userId ?? 'default');
+      _database.worksWithProgressChoices(userId: userId ?? profileId);
 
   /// Keeps a position that was not taken, so it can be offered on opening.
   void recordProgressChoice(LibraryProgressChoice choice) {
@@ -2102,7 +2130,7 @@ final class FundusLibrary {
 
   void clearProgressChoice(String workId, {String? userId}) {
     _ensureWritable();
-    _database.clearProgressChoice(workId, userId: userId ?? 'default');
+    _database.clearProgressChoice(workId, userId: userId ?? profileId);
   }
 
   /// Takes the position that was offered and makes it this device's.
@@ -2172,7 +2200,7 @@ final class FundusLibrary {
   void setFavourite({
     required String workId,
     required bool favourite,
-    String userId = 'default',
+    String? userId,
   }) {
     _ensureWritable();
     _database.setFavourite(
@@ -2187,14 +2215,14 @@ final class FundusLibrary {
   /// Separate from the position, because they answer different questions: the
   /// position is „wo war ich", this is „Folge 3 habe ich gesehen". A series is
   /// watched out of order often enough that one cannot stand in for the other.
-  Set<String> finishedFiles(String workId, {String userId = 'default'}) =>
+  Set<String> finishedFiles(String workId, {String? userId}) =>
       _database.finishedFiles(workId, userId: userId);
 
   void setFileFinished({
     required String workId,
     required String fileId,
     required bool finished,
-    String userId = 'default',
+    String? userId,
   }) {
     _ensureWritable();
     _database.setFileFinished(
@@ -2287,7 +2315,7 @@ final class FundusLibrary {
           .firstOrNull;
       if (relativePath != null) {
         final sidecar = File(
-          p.join(_workSidecarDirectory(sourcePath).path, 'progress.json'),
+          p.join(_personalDirectory(sourcePath).path, 'progress.json'),
         );
         final operation =
             _writeSidecar(
@@ -2593,7 +2621,7 @@ final class FundusLibrary {
 
   PlaybackSession savePlaybackSession(
     PlaybackSession session, {
-    String userId = 'default',
+    String? userId,
     String deviceId = 'desktop-local',
     int? expectedRevision,
   }) {
@@ -2609,7 +2637,7 @@ final class FundusLibrary {
   PlaybackSession? loadPlaybackSession(String sessionId) =>
       _database.loadPlaybackSession(sessionId);
 
-  PlaybackSession? latestPlaybackSession({String userId = 'default'}) =>
+  PlaybackSession? latestPlaybackSession({String? userId}) =>
       _database.latestPlaybackSession(userId: userId);
 
   /// Welche Werke seit [since] einen neuen Stand haben — die eine Frage, mit
@@ -2618,6 +2646,11 @@ final class FundusLibrary {
     DateTime? since, {
     int limit = 500,
   }) => _database.progressChangedSince(since, limit: limit);
+
+  List<({int cursor, String workId, DateTime updatedAt})> progressPage(
+    int after, {
+    int limit = 25,
+  }) => _database.progressPage(after, limit: limit);
 
   /// Welche Werke überhaupt etwas haben, das sich abgleichen ließe — ein
   /// Stand, eine Notiz, ein Lesezeichen, ein Schlagwort.
@@ -2922,7 +2955,7 @@ final class FundusLibrary {
   }
 
   void importWorkProperties(String workId, Object? encoded) {
-    if (encoded is! List) return;
+    if (encoded is! List || encoded.isEmpty) return;
     final existing = _database.loadWorkProperties(workId);
     for (final raw in encoded) {
       if (raw is! Map) continue;
@@ -3285,11 +3318,16 @@ final class FundusLibrary {
     return loadAnnotations(workId);
   }
 
-  Future<WorkAnnotations> saveWorkNote(String workId, String markdown) async {
+  Future<WorkAnnotations> saveWorkNote(
+    String workId,
+    String markdown, {
+    String? id,
+    DateTime? createdAt,
+  }) async {
     _ensureWritable();
     final normalized = markdown.trim();
     if (normalized.isEmpty) return loadAnnotations(workId);
-    _database.saveWorkNote(workId, normalized);
+    _database.saveWorkNote(workId, normalized, id: id, updatedAt: createdAt);
     if (_usesPortableSidecars(workId)) {
       await _writeAnnotationSidecars(workId);
     }
@@ -3393,7 +3431,8 @@ final class FundusLibrary {
     required String workId,
     String? fileId,
     required int value,
-    String userId = 'default',
+    String? userId,
+    DateTime? updatedAt,
   }) async {
     _ensureWritable();
     _database.setRating(
@@ -3401,6 +3440,7 @@ final class FundusLibrary {
       fileId: fileId,
       value: value,
       userId: userId,
+      updatedAt: updatedAt,
     );
     if (_usesPortableSidecars(workId)) await _writeAnnotationSidecars(workId);
     return loadAnnotations(workId);
@@ -3409,10 +3449,16 @@ final class FundusLibrary {
   Future<WorkAnnotations> deleteRating({
     required String workId,
     String? fileId,
-    String userId = 'default',
+    String? userId,
+    DateTime? updatedAt,
   }) async {
     _ensureWritable();
-    _database.deleteRating(workId: workId, fileId: fileId, userId: userId);
+    _database.deleteRating(
+      workId: workId,
+      fileId: fileId,
+      userId: userId,
+      updatedAt: updatedAt,
+    );
     if (_usesPortableSidecars(workId)) await _writeAnnotationSidecars(workId);
     return loadAnnotations(workId);
   }
@@ -4380,7 +4426,7 @@ final class FundusLibrary {
   Future<void> _writeAnnotationSidecars(String workId) async {
     final sourcePath = _database.workSourcePath(workId);
     if (sourcePath == null) return;
-    final sidecarDirectory = _workSidecarDirectory(sourcePath);
+    final sidecarDirectory = _personalDirectory(sourcePath);
     await sidecarDirectory.create(recursive: true);
     final annotations = loadAnnotations(workId);
     await File(
@@ -4537,7 +4583,7 @@ final class FundusLibrary {
     final sourcePath = _database.workSourcePath(workId);
     if (sourcePath == null) return;
     final file = File(
-      p.join(_workSidecarDirectory(sourcePath).path, 'progress.json'),
+      p.join(_personalDirectory(sourcePath).path, 'progress.json'),
     );
     if (!await file.exists()) return;
     final decoded = jsonDecode(await file.readAsString());
@@ -4596,7 +4642,7 @@ final class FundusLibrary {
       deviceId: decoded['device_id']?.toString() ?? 'portable-vault',
       deviceName: decoded['device_name']?.toString() ?? 'Vault',
       operationId:
-          'portable:$workId:${updatedAt.toUtc().millisecondsSinceEpoch}',
+          'portable:$profileId:$workId:${updatedAt.toUtc().millisecondsSinceEpoch}',
       updatedAt: updatedAt,
       checkpoint: true,
     );
@@ -4761,8 +4807,8 @@ final class FundusLibrary {
     String sourcePath,
     String workId,
   ) async {
-    final sidecarDirectory = _workSidecarDirectory(sourcePath);
-    if (!await sidecarDirectory.exists()) return;
+    final sidecarDirectory = _personalDirectory(sourcePath);
+    if (!await _workSidecarDirectory(sourcePath).exists()) return;
     var annotations = loadAnnotations(workId);
     final noteFile = File(p.join(sidecarDirectory.path, 'notes.md'));
     if (annotations.notes.isEmpty && await noteFile.exists()) {
@@ -4779,12 +4825,15 @@ final class FundusLibrary {
           _database.saveWorkNote(
             workId,
             note.markdown,
+            id: note.id,
             updatedAt: note.createdAt,
           );
         }
       }
     }
-    final metaFile = File(p.join(sidecarDirectory.path, 'meta.yaml'));
+    final metaFile = File(
+      p.join(_workSidecarDirectory(sourcePath).path, 'meta.yaml'),
+    );
     if (await metaFile.exists()) {
       final value = loadYaml(await metaFile.readAsString());
       if (value is Map) {
@@ -5063,18 +5112,20 @@ final class FundusLibrary {
           '${local.day.toString().padLeft(2, '0')} '
           '${local.hour.toString().padLeft(2, '0')}:'
           '${local.minute.toString().padLeft(2, '0')}';
-      return '<!-- fundus-note: ${note.createdAt.toUtc().toIso8601String()} -->\n'
+      return '<!-- fundus-note: ${note.createdAt.toUtc().toIso8601String()} ${note.id} -->\n'
           '## $date\n\n${note.markdown.trim()}';
     }).join('\n\n')}\n';
   }
 
-  static List<({String markdown, DateTime createdAt})> _parseNotes(
+  static List<({String markdown, DateTime createdAt, String? id})> _parseNotes(
     String source,
   ) {
-    final marker = RegExp(r'<!-- fundus-note: ([^>]+) -->\s*\n## [^\n]*\n\s*');
+    final marker = RegExp(
+      r'<!-- fundus-note: (\S+)(?: ([a-zA-Z0-9_-]{1,128}))? -->\s*\n## [^\n]*\n\s*',
+    );
     final matches = marker.allMatches(source).toList(growable: false);
     if (matches.isEmpty) return const [];
-    final notes = <({String markdown, DateTime createdAt})>[];
+    final notes = <({String markdown, DateTime createdAt, String? id})>[];
     for (var index = 0; index < matches.length; index++) {
       final match = matches[index];
       final createdAt = DateTime.tryParse(match.group(1)!.trim());
@@ -5084,7 +5135,7 @@ final class FundusLibrary {
           : source.length;
       final markdown = source.substring(match.end, end).trim();
       if (markdown.isEmpty) continue;
-      notes.add((markdown: markdown, createdAt: createdAt));
+      notes.add((markdown: markdown, createdAt: createdAt, id: match.group(2)));
     }
     return notes;
   }
@@ -5103,6 +5154,13 @@ final class FundusLibrary {
   Directory _portableWorkDirectory(String sourcePath) {
     final target = _safeWorkDirectory(sourcePath);
     return FileSystemEntity.isFileSync(target.path) ? target.parent : target;
+  }
+
+  Directory _personalDirectory(String sourcePath) {
+    final base = _workSidecarDirectory(sourcePath);
+    return isPrimaryProfile
+        ? base
+        : Directory(p.join(base.path, 'profiles', profileId));
   }
 
   Directory _workSidecarDirectory(String sourcePath) {

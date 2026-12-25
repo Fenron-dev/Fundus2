@@ -1,3 +1,32 @@
+import 'package:fundus_core/fundus_core.dart';
+
+/// Immutable positions survive subsequent writes to either device.
+final class SyncPosition {
+  const SyncPosition(this.position, this.finished, this.revision);
+  final MediaPosition position;
+  final bool finished;
+  final int revision;
+  Map<String, Object?> toJson() => {
+    'position': position.toJson(),
+    'finished': finished,
+    'revision': revision,
+  };
+  static SyncPosition? read(Object? data) {
+    if (data is! Map || data['revision'] is! int || data['position'] is! Map) {
+      return null;
+    }
+    try {
+      final p = MediaPosition.fromJson(
+        Map<String, Object?>.from(data['position'] as Map),
+      );
+      if (p.fileId == null || p.fileId!.isEmpty) return null;
+      return SyncPosition(p, data['finished'] == true, data['revision'] as int);
+    } on Object {
+      return null;
+    }
+  }
+}
+
 /// What the sync decided about one work.
 enum SyncDecision {
   /// The other side's state was newer and was taken.
@@ -17,6 +46,7 @@ enum SyncDecision {
   skipped('Dort nicht vorhanden'),
 
   /// Something went wrong for this work alone.
+  reverted('Andere Position übernommen'),
   failed('Fehlgeschlagen');
 
   const SyncDecision(this.label);
@@ -40,6 +70,12 @@ final class SyncEntry {
     this.mine,
     this.theirs,
     this.note,
+    this.localPosition,
+    this.remotePosition,
+    this.choseRemote,
+    this.localRevision,
+    this.remoteRevision,
+    this.libraryId,
   });
 
   factory SyncEntry.fromJson(Map<String, Object?> value) => SyncEntry(
@@ -53,6 +89,12 @@ final class SyncEntry {
     mine: value['mine'] as String?,
     theirs: value['theirs'] as String?,
     note: value['note'] as String?,
+    localPosition: SyncPosition.read(value['local_position']),
+    remotePosition: SyncPosition.read(value['remote_position']),
+    choseRemote: value['chose_remote'] as bool?,
+    localRevision: value['local_revision'] as int?,
+    remoteRevision: value['remote_revision'] as int?,
+    libraryId: value['library_id'] as String?,
   );
 
   final String workId;
@@ -66,6 +108,17 @@ final class SyncEntry {
   final String? mine;
   final String? theirs;
   final String? note;
+  final String? libraryId;
+  final SyncPosition? localPosition, remotePosition;
+  final bool? choseRemote;
+  final int? localRevision, remoteRevision;
+  bool get canRevert =>
+      isConflict &&
+      choseRemote != null &&
+      localPosition != null &&
+      remotePosition != null &&
+      localRevision != null &&
+      remoteRevision != null;
 
   bool get isConflict => decision == SyncDecision.conflict;
 
@@ -77,6 +130,12 @@ final class SyncEntry {
     'mine': mine,
     'theirs': theirs,
     'note': note,
+    'library_id': ?libraryId,
+    'local_position': ?localPosition?.toJson(),
+    'remote_position': ?remotePosition?.toJson(),
+    'chose_remote': ?choseRemote,
+    'local_revision': ?localRevision,
+    'remote_revision': ?remoteRevision,
   };
 }
 

@@ -101,6 +101,7 @@ class ServerHostController extends ChangeNotifier {
   final Set<String> _reopening = <String>{};
   final PeerAnnouncement _announcement = PeerAnnouncement();
 
+  ServerActivity activity = ServerActivity();
   ServerHostState get state => _state;
   bool get isRunning => _state == ServerHostState.running;
   bool get isBusy => _state == ServerHostState.starting;
@@ -287,6 +288,7 @@ class ServerHostController extends ChangeNotifier {
         // Was das andere Gerät gefragt hat und was es bekam — ohne diese
         // Zeilen ist „bei mir ist nichts erreichbar" nicht nachvollziehbar.
         requestObserver: _logRequest,
+        activity: activity = ServerActivity(),
         onLibraryUnusable: _reopenLibrary,
         speechModelDirectory: () =>
             settings.phononServerModelDirectory ??
@@ -484,7 +486,9 @@ class ServerHostController extends ChangeNotifier {
         );
         continue;
       }
-      if (active != null && active.root.absolute.path == path) {
+      if (active != null &&
+          active.isPrimaryProfile &&
+          active.root.absolute.path == path) {
         registry.register(active, name: source.name);
         _shared = active;
         statuses.add(
@@ -674,7 +678,11 @@ class ServerHostController extends ChangeNotifier {
   /// „verbunden" blinkt kurz auf, und erreichbar ist nichts.
   void _followLibrary() {
     final vault = library.library;
-    if (identical(vault, _shared)) {
+    if (identical(vault, _shared) ||
+        (vault != null &&
+            !vault.isPrimaryProfile &&
+            _shared == null &&
+            _ownedLibraries.containsKey(vault.root.absolute.path))) {
       // Dieselbe Bibliothek, aber ihr Inhalt ändert sich: ein Scan, eine
       // geänderte Angabe, ein neues Werk. Der Abzug, den die Freigabe hält,
       // gilt damit nicht mehr — gelesen wird er erst, wenn jemand fragt.
@@ -799,7 +807,7 @@ class ServerHostController extends ChangeNotifier {
             !_disposed &&
             _registry == registry) {
           final active = library.library;
-          if (active != null) {
+          if (active != null && active.isPrimaryProfile) {
             registry.register(active, name: entry.name);
             _shared = active;
             _failure = null;

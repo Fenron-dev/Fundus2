@@ -17,6 +17,20 @@ final class SyncReport {
     this.confirmedCheckpoints = const {},
   });
 
+  factory SyncReport.combine(Iterable<SyncReport> reports) {
+    final parts = reports.toList();
+    return SyncReport(
+      pulledProgress: parts.fold(0, (n, r) => n + r.pulledProgress),
+      pushedProgress: parts.fold(0, (n, r) => n + r.pushedProgress),
+      pulledMarks: parts.fold(0, (n, r) => n + r.pulledMarks),
+      pushedMarks: parts.fold(0, (n, r) => n + r.pushedMarks),
+      skipped: parts.fold(0, (n, r) => n + r.skipped),
+      failures: [for (final r in parts) ...r.failures],
+      entries: [for (final r in parts) ...r.entries],
+      agreedMarks: {for (final r in parts) ...r.agreedMarks},
+      confirmedCheckpoints: {for (final r in parts) ...r.confirmedCheckpoints},
+    );
+  }
   final int pulledProgress;
   final int pushedProgress;
   final int pulledMarks;
@@ -49,11 +63,15 @@ final class SyncReport {
     if (failures.isNotEmpty && !changedAnything) {
       return 'Abgleich fehlgeschlagen: ${failures.first}';
     }
+    if (skipped > 0 && !changedAnything) {
+      return '$skipped Werke nicht abgeglichen.';
+    }
     if (!changedAnything) return 'Nichts zu tun — alles war schon gleich.';
     final parts = <String>[
       if (pulledProgress > 0) '$pulledProgress Stände geholt',
       if (pushedProgress > 0) '$pushedProgress Stände gesendet',
       if (pulledMarks > 0) '$pulledMarks Marken geholt',
+      if (skipped > 0) '$skipped übersprungen',
       if (pushedMarks > 0) '$pushedMarks Marken gesendet',
     ];
     final tail = failures.isEmpty ? '' : ' · ${failures.length} Fehler';
@@ -74,8 +92,8 @@ final class SyncReport {
     pulledMarks: this.pulledMarks + pulledMarks,
     pushedMarks: this.pushedMarks + pushedMarks,
     skipped: this.skipped + skipped,
-    failures: [...failures, ?failure],
-    entries: [...entries, ?entry],
+    failures: failure == null ? failures : (failures..add(failure)),
+    entries: entry == null ? entries : (entries..add(entry)),
     agreedMarks: agreedMarks,
     confirmedCheckpoints: confirmedCheckpoints,
   );
@@ -110,6 +128,7 @@ final class FundusSync {
   /// of two positions cannot tell „the other one moved" from „both moved".
   final SyncBaseline baseline;
   final Map<String, String> _agreed;
+  Map<String, String> _titles = const {};
   final Set<String> checkpointConfirmationsRequired;
   final Map<String, LibraryPlaybackProgress> _confirmed = {};
 
@@ -131,8 +150,20 @@ final class FundusSync {
 
   /// Reconciles every work of the local vault.
   Future<SyncReport> run({Iterable<String>? workIds}) async {
-    var report = const SyncReport();
-    final ids = workIds ?? library.listWorks().map((work) => work.id).toList();
+    if (library.isReadOnly || !library.isPrimaryProfile) {
+      throw const FundusRemoteException(
+        'Abgleich nur im beschreibbaren Standardprofil möglich.',
+      );
+    }
+    var report = SyncReport(entries: <SyncEntry>[], failures: <String>[]);
+    final List<String> ids;
+    if (workIds == null) {
+      _titles = {for (final work in library.listWorks()) work.id: work.title};
+      ids = _titles.keys.toList();
+    } else {
+      ids = workIds.toList(growable: false);
+      _titles = library.workTitles(ids);
+    }
     for (final workId in ids) {
       try {
         report = await _syncWork(workId, report);
@@ -151,7 +182,20 @@ final class FundusSync {
           failure: error.message,
           entry: _entry(workId, SyncDecision.failed, note: error.message),
         );
-        if (!error.isTransient && error.statusCode == 401) break;
+        if (!error.isTransient && error.statusCode == 401) {
+          // The remaining works were not attempted. Retain them for retry.
+          var rest = false;
+          for (final pending in ids) {
+            if (rest) {
+              report = report._add(
+                entry: _entry(pending, SyncDecision.skipped),
+                skipped: 1,
+              );
+            }
+            if (pending == workId) rest = true;
+          }
+          break;
+        }
       }
     }
     // What both sides hold now, for the next run to measure from.
@@ -161,16 +205,23 @@ final class FundusSync {
       pulledMarks: report.pulledMarks,
       pushedMarks: report.pushedMarks,
       skipped: report.skipped,
-      failures: report.failures,
-      entries: report.entries,
+      failures: List.unmodifiable(report.failures),
+      entries: List.unmodifiable(report.entries),
       agreedMarks: Map.unmodifiable(_agreed),
       confirmedCheckpoints: Map.unmodifiable(_confirmed),
     );
   }
 
   Future<SyncReport> _syncWork(String workId, SyncReport report) async {
-    var result = await _syncProgress(workId, report);
-    return _syncMarks(workId, result);
+    final result = await _syncProgress(workId, report);
+    try {
+      return await _syncMarks(workId, result);
+    } on FundusRemoteException catch (error) {
+      return result._add(
+        failure: error.message,
+        entry: _entry(workId, SyncDecision.failed, note: error.message),
+      );
+    }
   }
 
   /// Reconciles one work's reading position.
@@ -187,6 +238,11 @@ final class FundusSync {
   Future<SyncReport> _syncProgress(String workId, SyncReport report) async {
     final mine = library.loadProgress(workId);
     final theirs = await client.progress(libraryId, workId);
+    if (library.loadProgress(workId)?.revision != mine?.revision) {
+      throw const FundusRemoteException(
+        'Stand während des Abgleichs geändert. Bitte erneut versuchen.',
+      );
+    }
     final base = baseline[workId];
 
     if (theirs == null) {
@@ -280,12 +336,17 @@ final class FundusSync {
     // Both moved since they last agreed. Something has to be chosen — a
     // position is not mergeable — but it is written down as contested.
     final chooseTheirs = takeTheirs();
+    int? remoteRevision = theirs.revision;
     if (chooseTheirs) {
       _keepAsQuestion(workId, mine);
       _pull(workId, theirs);
     } else {
       _keepAsQuestion(workId, theirs);
-      await _push(workId, mine);
+      remoteRevision = await _push(
+        workId,
+        mine,
+        expectedRevision: theirs.revision,
+      );
     }
     return report._add(
       pulledProgress: chooseTheirs ? 1 : 0,
@@ -293,6 +354,8 @@ final class FundusSync {
       entry: _entry(
         workId,
         SyncDecision.conflict,
+        choseRemote: chooseTheirs,
+        remoteRevision: remoteRevision,
         mine: mine,
         theirs: theirs,
         note: chooseTheirs
@@ -371,6 +434,8 @@ final class FundusSync {
     LibraryPlaybackProgress? mine,
     RemoteProgress? theirs,
     String? note,
+    bool? choseRemote,
+    int? remoteRevision,
   }) {
     // Whatever was decided is what both sides hold now, so that is the point
     // the next run measures from.
@@ -378,7 +443,7 @@ final class FundusSync {
       SyncDecision.pulled => theirs == null ? null : _markOfRemote(theirs),
       SyncDecision.pushed => mine == null ? null : _markOf(mine),
       SyncDecision.conflict =>
-        note != null && note.contains('von dort')
+        choseRemote == true
             ? (theirs == null ? null : _markOfRemote(theirs))
             : (mine == null ? null : _markOf(mine)),
       _ => null,
@@ -387,7 +452,27 @@ final class FundusSync {
 
     return SyncEntry(
       workId: workId,
-      title: _titleFor(workId),
+      title: _titles[workId] ?? workId,
+      libraryId: libraryId,
+      choseRemote: choseRemote,
+      remoteRevision: remoteRevision,
+      localRevision: choseRemote == null
+          ? null
+          : library.loadProgress(workId)?.revision,
+      localPosition: choseRemote == null || mine == null
+          ? null
+          : SyncPosition(
+              mine.position.withFileId(mine.fileId),
+              mine.finished,
+              mine.revision,
+            ),
+      remotePosition: choseRemote == null || theirs == null
+          ? null
+          : SyncPosition(
+              theirs.position.withFileId(theirs.fileId),
+              theirs.finished,
+              theirs.revision,
+            ),
       decision: decision,
       at: DateTime.now(),
       mine: mine == null ? null : _describe(mine.position),
@@ -395,14 +480,6 @@ final class FundusSync {
       note: note,
     );
   }
-
-  String _titleFor(String workId) =>
-      library
-          .listWorks(includeMissing: true)
-          .where((work) => work.id == workId)
-          .map((work) => work.title)
-          .firstOrNull ??
-      workId;
 
   /// A position in words. „Minute 42" is a thing a person can weigh up;
   /// „2520.0" is not.
@@ -447,7 +524,11 @@ final class FundusSync {
     );
   }
 
-  Future<void> _push(String workId, LibraryPlaybackProgress mine) async {
+  Future<int?> _push(
+    String workId,
+    LibraryPlaybackProgress mine, {
+    int? expectedRevision,
+  }) async {
     final confirm =
         checkpointConfirmationsRequired.contains(workId) &&
         mine.checkpoint &&
@@ -463,6 +544,7 @@ final class FundusSync {
       updatedAt: mine.updatedAt,
       checkpoint: mine.checkpoint,
       confirmCheckpoint: confirm,
+      expectedRevision: expectedRevision,
     );
     if (confirm &&
         acknowledged != null &&
@@ -474,6 +556,7 @@ final class FundusSync {
         _samePlace(mine, acknowledged)) {
       _confirmed[workId] = mine;
     }
+    return acknowledged?.revision;
   }
 
   Future<SyncReport> _syncMarks(String workId, SyncReport report) async {
@@ -554,41 +637,96 @@ final class FundusSync {
       result = result._add(pushedMarks: 1);
     }
 
-    // Bewertungen sind Zustände pro Werk/Kapitel, keine additiven Marken:
-    // derselbe Schlüssel wird mit dem neueren lokalen Wert gespiegelt.
-    final theirsByFile = {
-      for (final rating in theirs.ratings) rating.fileId ?? '': rating,
-    };
-    final mineByFile = {
-      for (final rating in mine.ratings) rating.fileId ?? '': rating,
-    };
-    for (final rating in theirs.ratings) {
-      final local = mineByFile[rating.fileId ?? ''];
-      if (local == null ||
-          (local.value != rating.value &&
-              (rating.updatedAt == null ||
-                  rating.updatedAt!.isAfter(local.updatedAt)))) {
-        if (library.isReadOnly) continue;
-        await library.setRating(
-          workId: workId,
-          fileId: rating.fileId,
-          value: rating.value,
+    final localNotes = {for (final n in mine.notes) n.id: n};
+    final remoteNotes = {for (final n in theirs.notes) n.id: n};
+    if (!library.isReadOnly) {
+      for (final note in theirs.notes) {
+        if (localNotes.containsKey(note.id)) continue;
+        await library.saveWorkNote(
+          workId,
+          note.markdown,
+          id: note.id,
+          createdAt: note.createdAt,
         );
         result = result._add(pulledMarks: 1);
       }
     }
-    for (final rating in mine.ratings) {
-      final remote = theirsByFile[rating.fileId ?? ''];
-      if (remote == null ||
-          (remote.value != rating.value &&
-              (remote.updatedAt == null ||
-                  rating.updatedAt.isAfter(remote.updatedAt!)))) {
-        await client.saveRating(
-          libraryId: libraryId,
-          workId: workId,
-          fileId: rating.fileId,
-          value: rating.value,
+    for (final note in mine.notes) {
+      if (remoteNotes.containsKey(note.id)) continue;
+      if (!theirs.supportsNoteIds) {
+        throw const FundusRemoteException(
+          'Bitte die Gegenstelle für Werknotizen aktualisieren.',
         );
+      }
+      await client.saveNote(libraryId: libraryId, workId: workId, note: note);
+      result = result._add(pushedMarks: 1);
+    }
+
+    // Merge current votes and durable deletions by their original timestamp.
+    // On a tie deletion wins, then a deterministic vote ordering.
+    final local = <String, RemoteRating>{
+      for (final r in mine.ratings)
+        r.fileId ?? '': RemoteRating(
+          fileId: r.fileId,
+          value: r.value,
+          updatedAt: r.updatedAt,
+        ),
+      for (final d in mine.deletedRatings.entries)
+        d.key: RemoteRating(
+          fileId: d.key.isEmpty ? null : d.key,
+          value: 0,
+          updatedAt: d.value,
+        ),
+    };
+    final remote = {for (final r in theirs.ratings) r.fileId ?? '': r};
+    for (final key in {...local.keys, ...remote.keys}) {
+      final a = local[key], b = remote[key];
+      final at = a?.updatedAt?.millisecondsSinceEpoch ?? 0,
+          bt = b?.updatedAt?.millisecondsSinceEpoch ?? 0;
+      if (a != null && b != null && a.value == b.value && at == bt) continue;
+      int rank(int v) => v == 0 ? 2 : v;
+      final pull =
+          b != null &&
+          (a == null || bt > at || (at == bt && rank(b.value) > rank(a.value)));
+      if (pull) {
+        if (library.isReadOnly) continue;
+        if (b.value == 0) {
+          await library.deleteRating(
+            workId: workId,
+            fileId: b.fileId,
+            updatedAt: b.updatedAt,
+          );
+        } else {
+          await library.setRating(
+            workId: workId,
+            fileId: b.fileId,
+            value: b.value,
+            updatedAt: b.updatedAt,
+          );
+        }
+        result = result._add(pulledMarks: 1);
+      } else if (a != null) {
+        if (a.value == 0) {
+          if (!theirs.supportsDeletions) {
+            throw const FundusRemoteException(
+              'Bitte die Gegenstelle für gelöschte Bewertungen aktualisieren.',
+            );
+          }
+          await client.deleteRating(
+            libraryId: libraryId,
+            workId: workId,
+            fileId: a.fileId,
+            updatedAt: a.updatedAt,
+          );
+        } else {
+          await client.saveRating(
+            libraryId: libraryId,
+            workId: workId,
+            fileId: a.fileId,
+            value: a.value,
+            updatedAt: a.updatedAt,
+          );
+        }
         result = result._add(pushedMarks: 1);
       }
     }

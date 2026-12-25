@@ -136,6 +136,10 @@ jobs:
         shell: pwsh
         run: |
           $release = (Resolve-Path "build/windows/x64/runner/Release").Path
+          $mpv = Get-FileHash (Join-Path $release "libmpv-2.dll") -Algorithm SHA256
+          if ($mpv.Hash -ne "0cdea144d82472c0fa7b74e6184d30cbea123d2bcad9f4f8dec9bded4fccb62a") {
+            throw "Unexpected libmpv binary"
+          }
           $env:PATH = "$release;$env:PATH"
           flutter test test/windows_player_smoke_test.dart --reporter expanded
 
@@ -162,6 +166,19 @@ jobs:
             }
             Copy-Item $source (Join-Path $release $name) -Force
           }
+
+      - name: Record packaged native libraries and sources
+        shell: pwsh
+        run: |
+          $release = (Resolve-Path "app/build/windows/x64/runner/Release").Path
+          Copy-Item app/windows/media_runtime/CMakeLists.txt (Join-Path $release "native-sources.txt")
+          Get-ChildItem $release -Recurse -Filter *.dll | ForEach-Object {
+            [PSCustomObject]@{
+              path = [IO.Path]::GetRelativePath($release, $_.FullName)
+              version = $_.VersionInfo.FileVersion
+              sha256 = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
+            }
+          } | ConvertTo-Json | Set-Content (Join-Path $release "native-inventory.json") -Encoding utf8
 
       - name: Package application
         working-directory: app

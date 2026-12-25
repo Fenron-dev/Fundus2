@@ -342,7 +342,9 @@ void _phononWorker(SendPort host) async {
             if (!Directory(directory).existsSync()) {
               throw const FormatException('Phonon-Modellordner fehlt.');
             }
-            if (!Platform.isMacOS) {
+            final coreMl =
+                Platform.isMacOS && File('$directory/bundle.json').existsSync();
+            if (!coreMl) {
               final config = File('$directory/config.json');
               final tokenizer = File('$directory/tokenizer.json');
               final q8 = File('$directory/model.q8.gguf');
@@ -379,7 +381,7 @@ void _phononWorker(SendPort host) async {
             try {
               handle = api.createWithVoices(
                 path,
-                Platform.isMacOS ? 2 : 0,
+                coreMl ? 2 : 0,
                 lang,
                 catalogue,
               );

@@ -93,6 +93,7 @@ final class WorkAnnotations {
     this.bookmarks = const [],
     this.highlights = const [],
     this.ratings = const [],
+    this.deletedRatings = const {},
   });
 
   final List<String> tags;
@@ -103,6 +104,9 @@ final class WorkAnnotations {
   final List<LibraryBookmark> bookmarks;
   final List<LibraryHighlight> highlights;
   final List<LibraryRating> ratings;
+
+  /// Deletion timestamps by file ID. The empty key denotes a work vote.
+  final Map<String, DateTime> deletedRatings;
 
   int get thumbsUpCount => ratings.where((rating) => rating.value > 0).length;
   int get thumbsDownCount => ratings.where((rating) => rating.value < 0).length;

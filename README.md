@@ -55,7 +55,7 @@ Lauffähig als Einzelplatz-Bibliothek:
 - Einstellungen mit Thema, Dichte, Bibliotheken, Geräten und Diagnose
 - Hell und Dunkel gleichwertig, Dichteumschaltung komfortabel/kompakt
 
-Datenmodell (Schema 26):
+Datenmodell (Schema 29):
 
 - `sources` — die geöffnete Bibliothek ist selbst eine Quelle
 - `availability` auf Dateien und Werken; der Pfad ist nicht mehr die Identität
@@ -66,7 +66,7 @@ Datenmodell (Schema 26):
 - unveränderliche Bildversionen im Vault, bildgenaue Rücknahme und einstellbare
   Aufbewahrung für ältere Änderungspakete und Bilder
 
-Schema 26 migriert vorhandene Indizes ohne Änderung der Medien oder persönlichen
+Schema 29 bereinigt doppelte Werkbewertungen, behält die neueste Stimme und speichert Löschzeitpunkte für den Geräteabgleich. Das Update migriert vorhandene Indizes ohne Änderung der Medien oder persönlichen
 Stände. Ältere Clients können den neueren Index nicht öffnen; beteiligte Apps
 aktualisieren und vorher eine Sicherung erstellen. Die automatische Erfassung
 aller Metadatenübernahmen beim Bibliotheksscan ist noch in Arbeit.
@@ -76,12 +76,19 @@ Downloads, Metadaten-Abgleich und Schutzmodus sind inzwischen im Workspace
 vorhanden. `legacy/` bleibt als Referenz erhalten und ist kein Bestandteil des
 aktiven Builds.
 
+Die [Anleitung zu Schema 29 und den neuen Funktionen](docs/UMSETZUNG_PROJEKTPRUEFUNG.md)
+erklärt Gerätewechsel, lokale Profile, Inhaltssuche, Regale, Medienwelten,
+TV und Serverwartung. Sie beschreibt auch den Android-Ordnerimport und die
+Prüfung der nativen Windows-Medienbibliotheken.
+
 ### Datensicherung und Dauerbetrieb
 
 `Einstellungen → Serverwartung` sichert einen konsistenten SQLite-Schnappschuss
 zusammen mit Fundus-Metadaten und Bildern als ZIP. Enthalten sind auch eigene
 Eigenschaften, Personenprofile, Bewertungen und Teile-Metadaten. Die Sicherung
 enthält private Daten, aber keine Geräte-Schlüssel oder Mediendateien.
+Für manuelle und automatische Sicherungen ist Passwortschutz optional.
+Überfällige Sicherungen werden beim nächsten Öffnen nachgeholt.
 Die Wiederherstellung prüft das Archiv und die Datenbank und legt ausschließlich
 einen **neuen** Vault-Ordner an. Medien anschließend mit denselben relativen
 Pfaden separat zurückkopieren; vorhandene Vaults werden nicht überschrieben.

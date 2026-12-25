@@ -57,6 +57,12 @@ abstract final class SettingsAreas {
       description: 'Wie viel Zeit mit welchen Werken, Jahr für Jahr.',
     ),
     SettingsArea(
+      key: 'entdecken',
+      label: 'Regale, Medienwelten & TV',
+      icon: FundusIcons.viewGrid,
+      description: 'Startseite, Lieblingsreihen und eigenes Programm.',
+    ),
+    SettingsArea(
       key: 'bibliotheken',
       label: 'Bibliotheken',
       icon: FundusIcons.vault,

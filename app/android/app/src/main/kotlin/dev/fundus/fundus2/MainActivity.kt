@@ -36,6 +36,7 @@ import io.flutter.plugin.common.MethodChannel
  * kept verbatim under legacy/android/MainActivity.kt.reference.
  */
 class MainActivity : AudioServiceFragmentActivity() {
+    private var treeResult: MethodChannel.Result? = null
     private var pendingStorageResult: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -45,6 +46,20 @@ class MainActivity : AudioServiceFragmentActivity() {
             STORAGE_CHANNEL,
         ).setMethodCallHandler { call, result ->
             when (call.method) {
+                "importTree" -> {
+                    if (treeResult != null) {
+                        result.error("busy", "Import läuft bereits.", null)
+                    } else {
+                        treeResult = result
+                        try {
+                            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), REQUEST_TREE)
+                        } catch (_: Exception) {
+                            treeResult = null
+                            result.error("picker", "Ordnerauswahl nicht verfügbar.", null)
+                        }
+                    }
+                }
                 "isGranted" -> result.success(hasDirectStorageAccess())
                 "request" -> requestDirectStorageAccess(result)
                 "storageRoot" -> result.success(
@@ -175,6 +190,23 @@ class MainActivity : AudioServiceFragmentActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_TREE) {
+            val result = treeResult ?: return
+            val uri = data?.data
+            if (resultCode != RESULT_OK || uri == null) {
+                treeResult = null
+                result.success(null)
+                return
+            }
+            Thread {
+                val path = try { TreeImport(applicationContext).copy(uri) } catch (_: Exception) { null }
+                runOnUiThread {
+                    treeResult = null
+                    if (path == null) result.error("import", "Ordner konnte nicht kopiert werden.", null)
+                    else result.success(path)
+                }
+            }.start()
+        }
         if (requestCode == REQUEST_MANAGE_STORAGE) finishStorageRequest()
     }
 
@@ -196,6 +228,7 @@ class MainActivity : AudioServiceFragmentActivity() {
     companion object {
         private const val STORAGE_CHANNEL = "dev.fundus/android_storage_access"
         private const val DEVICE_CHANNEL = "dev.fundus/device"
+        private const val REQUEST_TREE = 7303
         private const val REQUEST_MANAGE_STORAGE = 7301
         private const val REQUEST_LEGACY_STORAGE = 7302
     }

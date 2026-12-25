@@ -4,6 +4,7 @@ import 'package:fundus_core/fundus_core.dart';
 import 'package:fundus_design/fundus_design.dart';
 
 import '../../app/fundus_scope.dart';
+import '../../data/discovery.dart';
 import 'downloads_screen.dart' show formatBytes;
 
 Future<void> showOfflineSettings(BuildContext context, {String? workId}) {
@@ -167,6 +168,19 @@ class _OfflineSettingsState extends State<_OfflineSettings> {
     final scope = widget.scope;
     if (rule.scope == OfflineRuleScope.work) {
       return scope.library.workById(rule.targetId)?.title;
+    }
+    if (rule.targetId.startsWith('smart/')) {
+      final vault = scope.library.library;
+      if (vault == null) return null;
+      final group = Discovery(
+        scope.settings,
+        vault,
+      ).groups.where((g) => 'smart/${g.id}' == rule.targetId).firstOrNull;
+      if (group == null ||
+          group.resolve(scope.library.works, _shelves).isEmpty) {
+        return null;
+      }
+      return 'Regal · ${group.name}';
     }
     final shelf = _shelves
         .where((view) => view.id == rule.targetId)

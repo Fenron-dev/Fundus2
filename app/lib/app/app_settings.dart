@@ -99,6 +99,7 @@ class AppSettings extends ChangeNotifier {
     'mal_client_id',
     'protection_pin',
     'tracking_credentials',
+    'backup_passwords',
   };
 
   static Future<AppSettings> load({
@@ -994,6 +995,51 @@ class AppSettings extends ChangeNotifier {
     final bookmarks = vaultBookmarks;
     if (bookmarks.containsKey(path)) {
       await setVaultBookmarks({...bookmarks}..remove(path));
+    }
+  }
+
+  int get lockAfterMinutes => _values['lock_after_minutes'] as int? ?? -1;
+  Future<void> setLockAfterMinutes(int minutes) =>
+      _set('lock_after_minutes', minutes);
+
+  Map<String, Object?> _map(String key) =>
+      _values[key] is Map ? Map<String, Object?>.from(_values[key] as Map) : {};
+  Map<String, Object?> discoveryData(String key) {
+    final item = _map('discovery')[key];
+    return item is Map ? Map<String, Object?>.from(item) : {};
+  }
+
+  Future<void> saveDiscovery(String key, Map<String, Object?> data) =>
+      _set('discovery', {..._map('discovery'), key: data});
+
+  Map<String, Object?> transferReceipt(String key) {
+    final data = _map('transfer_receipts')[key];
+    return data is Map ? Map<String, Object?>.from(data) : {};
+  }
+
+  Future<void> saveTransferReceipt(String key, Map<String, Object?> receipt) =>
+      _set('transfer_receipts', {..._map('transfer_receipts'), key: receipt});
+
+  Map<String, Object?> backupState(String vaultId) {
+    final state = _map('backup_plans')[vaultId];
+    return state is Map ? Map<String, Object?>.from(state) : {};
+  }
+
+  Future<void> updateBackup(String vaultId, Map<String, Object?> values) =>
+      _set('backup_plans', {
+        ..._map('backup_plans'),
+        vaultId: {...backupState(vaultId), ...values},
+      });
+  String? backupPassword(String vaultId) =>
+      _map('backup_passwords')[vaultId] as String?;
+  Future<void> saveBackupPassword(String vaultId, String? password) async {
+    final previous = _map('backup_passwords');
+    final entries = Map.of(previous)..remove(vaultId);
+    if (password != null) entries[vaultId] = password;
+    await _set('backup_passwords', entries);
+    if (!secureStorageAvailable && password != null) {
+      await _set('backup_passwords', previous);
+      throw StateError('Sicherer Speicher nicht verfügbar.');
     }
   }
 

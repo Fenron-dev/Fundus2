@@ -1,6 +1,8 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/material.dart';
+import 'package:fundus/app/fundus_scope.dart';
 import 'package:fundus/app/app_settings.dart';
 import 'package:fundus/data/library_controller.dart';
 import 'package:fundus/data/protection.dart';
@@ -46,6 +48,35 @@ void main() {
     protection.dispose();
     library.dispose();
     await root.delete(recursive: true);
+  });
+
+  testWidgets('automatic lock hides private work on timeout or background', (
+    tester,
+  ) async {
+    await protection.setMode(ProtectionMode.hide);
+    await protection.unlockAuthenticatedSession();
+    await settings.setLockAfterMinutes(1);
+    final key = GlobalKey<FundusScopeState>();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: FundusScope(
+          key: key,
+          settings: settings,
+          library: library,
+          protection: protection,
+          child: const SizedBox.expand(),
+        ),
+      ),
+    );
+    expect(protection.isUnlocked, isTrue);
+    await tester.pump(const Duration(seconds: 61));
+    expect(protection.isUnlocked, isFalse);
+    expect(library.works, isEmpty);
+    await protection.unlockAuthenticatedSession();
+    await key.currentState!.setPrivacyTimeout(0);
+    key.currentState!.didChangeAppLifecycleState(AppLifecycleState.hidden);
+    expect(protection.isUnlocked, isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   test('ohne Schutz ist alles zu sehen', () {

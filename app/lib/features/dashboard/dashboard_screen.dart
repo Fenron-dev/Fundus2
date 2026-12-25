@@ -9,6 +9,7 @@ import 'package:local_auth/local_auth.dart';
 import '../../app/app_navigation.dart';
 import '../../app/fundus_scope.dart';
 import '../../data/media_type.dart';
+import '../../data/discovery.dart';
 import '../../data/protection.dart';
 import '../../data/work_view.dart';
 import '../library/unassigned_folders_card.dart';
@@ -26,10 +27,34 @@ class DashboardScreen extends StatefulWidget {
 
 class _DashboardScreenState extends State<DashboardScreen> {
   Set<String> _hiddenFromDashboard = const {};
+  Map<String, int> _votes = const {};
+  Object? _voteSource;
+  Object? _cachedWorks;
+  Object? _filter;
+  int? _seed;
+  List<Recommendation> _ranked = const [];
+  void _updateVotes(FundusScopeState scope) {
+    final vault = scope.library.library;
+    final source = scope.library.works;
+    if (vault == null || identical(source, _voteSource)) return;
+    _voteSource = source;
+    _votes = const {};
+    vault.profileVotes().then((votes) {
+      if (mounted &&
+          identical(source, _voteSource) &&
+          identical(vault, scope.library.library)) {
+        setState(() {
+          _votes = votes;
+          _cachedWorks = null;
+        });
+      }
+    }, onError: (Object _) {});
+  }
 
   Future<void> _hideFromDashboard(WorkView work) async {
     final scope = FundusScope.of(context);
     setState(() {
+      _cachedWorks = null;
       _hiddenFromDashboard = {..._hiddenFromDashboard, work.id};
     });
     await scope.settings.setDashboardWorkVisible(work.id, false);
@@ -38,9 +63,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback(
-      (_) => FundusScope.of(context).reloadPlaylists(),
-    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final scope = FundusScope.of(context);
+      scope.reloadPlaylists();
+      unawaited(scope.reloadSavedViews());
+    });
   }
 
   @override
@@ -95,7 +123,30 @@ class _DashboardScreenState extends State<DashboardScreen> {
     // Something to watch, drawn from the whole library rather than from one
     // shelf: a start screen that only ever offers what is already half
     // finished never shows anybody the rest of what they own.
-    final picks = _picks(dashboardWorks);
+    final vault = scope.library.library;
+    final custom = vault == null ? null : Discovery(scope.settings, vault);
+    final hidden = custom?.hidden ?? const <String>{};
+    _updateVotes(scope);
+    if (_cachedWorks != allWorks ||
+        _seed != scope.suggestionSeed ||
+        scope.filter != _filter) {
+      _cachedWorks = allWorks;
+      _filter = scope.filter;
+      _seed = scope.suggestionSeed;
+      _ranked = recommendations(
+        dashboardWorks,
+        _votes,
+        seed: scope.suggestionSeed,
+      );
+    }
+    final chosen = _ranked.take(stage == FundusStageSize.handset ? 1 : 2);
+    final picks = chosen.map((r) => r.work).toList();
+    final reasons = {for (final r in chosen) r.work.id: r.reason};
+    final sections = <Programme, List<WorkView>>{
+      for (final group in custom?.groups ?? const <Programme>[])
+        if (group.pinned)
+          group: group.resolve(dashboardWorks, scope.savedViews),
+    };
 
     return ListView(
       padding: EdgeInsets.only(top: stage.gutter, bottom: FundusSpace.x16),
@@ -117,20 +168,62 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   ),
                 ),
               ),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  icon: const Icon(Icons.tune),
+                  label: const Text('Regale, Medienwelten & TV'),
+                  onPressed: () => scope.navigation.go(
+                    const SettingsRoute(category: 'entdecken'),
+                  ),
+                ),
+              ),
               if (scope.library.isScanning) const _ScanBanner(),
               const UnassignedFoldersCard(),
             ],
           ),
         ),
-        if (picks.isNotEmpty) ...[
+        for (final e in sections.entries.where((e) => e.value.isNotEmpty)) ...[
+          _Heading(
+            e.key.name,
+            gutter: stage.gutter,
+            action: TextButton(
+              onPressed: () => scope.navigation.go(
+                const SettingsRoute(category: 'entdecken'),
+              ),
+              child: Text(
+                e.key.kind == GroupKind.channel ? 'Programm' : 'Alle',
+              ),
+            ),
+          ),
+          SizedBox(
+            height: workPosterExtent(
+              width: stage.posterWidth,
+              textScaler: MediaQuery.textScalerOf(context),
+            ),
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              padding: EdgeInsets.symmetric(horizontal: stage.gutter),
+              itemCount: min(20, e.value.length),
+              separatorBuilder: (_, _) => SizedBox(width: stage.railGap),
+              itemBuilder: (_, i) => WorkPoster(
+                work: e.value[i],
+                width: stage.posterWidth,
+                onTap: () => scope.navigation.go(WorkRoute(e.value[i].id)),
+              ),
+            ),
+          ),
+        ],
+        if (!hidden.contains('picks') && picks.isNotEmpty) ...[
           const SizedBox(height: FundusSpace.x6),
           _Spotlights(
             picks: picks,
+            reasons: reasons,
             stage: stage,
             onReroll: scope.reshuffleSuggestion,
           ),
         ],
-        if (continuing.isNotEmpty) ...[
+        if (!hidden.contains('continue') && continuing.isNotEmpty) ...[
           _Heading(
             'Fortsetzen',
             hint: scope.settings.peers.isEmpty ? null : 'synchronisiert',
@@ -152,7 +245,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
             ),
           ),
         ],
-        if (favourites.isNotEmpty) ...[
+        if (!hidden.contains('favourites') && favourites.isNotEmpty) ...[
           _Heading(
             'Favoriten',
             gutter: stage.gutter,
@@ -189,7 +282,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
             ),
           ),
         ],
-        if (scope.playlists.isNotEmpty) ...[
+        if (!hidden.contains('lists') && scope.playlists.isNotEmpty) ...[
           _Heading(
             'Listen',
             gutter: stage.gutter,
@@ -210,7 +303,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
             ),
           ),
         ],
-        if (played.isNotEmpty) ...[
+        if (!hidden.contains('played') && played.isNotEmpty) ...[
           _Heading('Zuletzt gesehen', gutter: stage.gutter),
           SizedBox(
             height: workPosterExtent(
@@ -246,7 +339,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
               ),
             ),
           )
-        else ...[
+        else if (!hidden.contains('recent')) ...[
           _Heading(
             'Zuletzt hinzugefügt',
             gutter: stage.gutter,
@@ -273,6 +366,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
               ),
             ),
           ),
+        ],
+        if (recent.isNotEmpty && !hidden.contains('types')) ...[
           _Heading('Medientypen', gutter: stage.gutter),
           Padding(
             padding: EdgeInsets.symmetric(horizontal: stage.gutter),
@@ -282,17 +377,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
       ],
     );
   }
-
-  /// One suggestion on a phone, two where there is room for two.
-  List<WorkView> _picks(List<WorkView> works) {
-    if (works.isEmpty) return const [];
-    final wanted = FundusStageSize.of(context) == FundusStageSize.handset
-        ? 1
-        : 2;
-    final pool = [...works]
-      ..shuffle(Random(FundusScope.of(context).suggestionSeed));
-    return pool.take(wanted.clamp(1, pool.length)).toList(growable: false);
-  }
 }
 
 enum _UnlockMethod { biometric, pin }
@@ -301,11 +385,13 @@ enum _UnlockMethod { biometric, pin }
 class _Spotlights extends StatelessWidget {
   const _Spotlights({
     required this.picks,
+    required this.reasons,
     required this.stage,
     required this.onReroll,
   });
 
   final List<WorkView> picks;
+  final Map<String, String> reasons;
   final FundusStageSize stage;
   final VoidCallback onReroll;
 
@@ -324,7 +410,9 @@ class _Spotlights extends StatelessWidget {
         work: work,
         stage: stage,
         height: height,
-        kicker: first ? 'Vorschlag für heute' : 'Oder das hier',
+        kicker: reasons[work.id] == 'Noch nicht begonnen'
+            ? (first ? 'Vorschlag für heute' : 'Oder das hier')
+            : reasons[work.id]!,
         onOpen: () => scope.play(work),
         onDetails: () => scope.navigation.go(WorkRoute(work.id)),
         onReroll: first ? onReroll : null,
@@ -389,7 +477,7 @@ class _Greeting extends StatelessWidget {
               ),
               const SizedBox(height: FundusSpace.x1),
               Text(
-                '${scope.library.displayName} · ${_count(workCount)} Werke',
+                '${scope.library.displayName} · ${_count(workCount)} Werke · ${scope.library.profileName}',
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: tokens.textMuted,
                 ),

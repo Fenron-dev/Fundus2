@@ -2,6 +2,11 @@ name: Build Android Preview
 
 on:
   workflow_dispatch:
+    inputs:
+      direct_storage:
+        description: 'Optionaler Direktzugriff auf bestehende Android-Bibliotheken (erweiterte Dateirechte)'
+        type: boolean
+        default: false
   workflow_run:
     workflows: [CI]
     types: [completed]
@@ -185,16 +190,17 @@ jobs:
       - name: Build Android APK
         working-directory: app
         env:
+          FUNDUS_DIRECT_STORAGE: ${{ inputs.direct_storage && 'true' || 'false' }}
           FUNDUS_ANDROID_STORE_FILE: ${{ steps.signing.outputs.store-file }}
           FUNDUS_ANDROID_STORE_PASSWORD: ${{ secrets.FUNDUS_ANDROID_STORE_PASSWORD }}
           FUNDUS_ANDROID_KEY_ALIAS: ${{ secrets.FUNDUS_ANDROID_KEY_ALIAS }}
           FUNDUS_ANDROID_KEY_PASSWORD: ${{ secrets.FUNDUS_ANDROID_KEY_PASSWORD }}
-        run: flutter build apk --release --build-number=${{ github.run_number }} --dart-define=FUNDUS_VERSION=0.2.0 --dart-define=FUNDUS_BUILD=${{ github.run_number }} --dart-define=FUNDUS_COMMIT="$FUNDUS_COMMIT"
+        run: flutter build apk --release --dart-define=FUNDUS_DIRECT_STORAGE="$FUNDUS_DIRECT_STORAGE" --build-number=${{ github.run_number }} --dart-define=FUNDUS_VERSION=0.2.0 --dart-define=FUNDUS_BUILD=${{ github.run_number }} --dart-define=FUNDUS_COMMIT="$FUNDUS_COMMIT"
 
       - name: Upload preview
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: Fundus-Android-${{ env.FUNDUS_COMMIT }}
+          name: Fundus-Android-${{ inputs.direct_storage && 'Direkt-' || '' }}${{ env.FUNDUS_COMMIT }}
           path: app/build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
           retention-days: 90

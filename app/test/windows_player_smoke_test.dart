@@ -31,6 +31,23 @@ void main() {
             .firstWhere((position) => position > Duration.zero)
             .timeout(const Duration(seconds: 10));
         expect(position, greaterThan(Duration.zero));
+        // MPEG-4 test pattern, 24 frames at 128x72. Require actual decoded
+        // frame parameters with a headless output on the Windows runner.
+        await native.setProperty('vo', 'null');
+        await native.setProperty('vid', 'auto');
+        await engine.open(File('test/fixtures/decode.mp4').absolute.uri);
+        await engine.play();
+        final deadline = DateTime.now().add(const Duration(seconds: 10));
+        while (DateTime.now().isBefore(deadline)) {
+          if (await native.getProperty('video-params/w') == '128' &&
+              await native.getProperty('video-params/h') == '72' &&
+              (double.tryParse(await native.getProperty('time-pos')) ?? 0) >
+                  0) {
+            return;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        fail('No decoded 128 × 72 video frame after audio playback.');
       } finally {
         await engine.dispose();
         await root.delete(recursive: true);

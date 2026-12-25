@@ -341,23 +341,39 @@ final class FundusRemoteClient {
     ],
   );
 
-  /// The other side's reading position for a work, or null if it has none.
-  /// Welche Werke drüben überhaupt etwas haben, das sich abgleichen ließe.
-  ///
-  /// Eine Gegenstelle, die das noch nicht kennt, antwortet mit einem Fehler;
-  /// dann bleibt es bei dem, was diese Seite für abgleichenswert hält.
   Future<Set<String>> worksWorthSyncing(String libraryId) async {
-    try {
-      final decoded = await _get('/v1/libraries/$libraryId/sync-index');
-      final works = decoded['works'];
-      if (works is! List) return const {};
-      return {
-        for (final id in works)
-          if (id is String) id,
-      };
-    } on FundusRemoteException {
-      return const {};
+    final decoded = await _get('/v1/libraries/$libraryId/sync-index');
+    final works = decoded['works'];
+    if (works is! List || works.any((id) => id is! String)) {
+      throw const FundusRemoteException('Unvollständiger Abgleichsindex.');
     }
+    return works.cast<String>().toSet();
+  }
+
+  /// Legacy peers ignore the revision parameter and return a timestamp list.
+  Future<({int? next, List<({String workId, DateTime updatedAt})> changes})>
+  progressPage(String libraryId, int after) async {
+    final response = await _get(
+      '/v1/libraries/$libraryId/progress',
+      query: {'after_revision': '$after'},
+    );
+    final rows = response['changed'];
+    final next = response['next_revision'];
+    if (rows is! List || (next != null && (next is! int || next < after))) {
+      throw const FundusRemoteException('Ungültige Fortschrittsseite.');
+    }
+    final changes = <({String workId, DateTime updatedAt})>[];
+    for (final row in rows) {
+      if (row is! Map || row['work_id'] is! String) {
+        throw const FundusRemoteException('Ungültiger Fortschritt.');
+      }
+      final date = DateTime.tryParse('${row['updated_at']}');
+      if (date == null) {
+        throw const FundusRemoteException('Ungültiger Zeitpunkt.');
+      }
+      changes.add((workId: row['work_id'] as String, updatedAt: date.toUtc()));
+    }
+    return (next: next as int?, changes: changes);
   }
 
   /// Welche Werke drüben seit [since] einen neuen Stand haben.
@@ -433,6 +449,7 @@ final class FundusRemoteClient {
     DateTime? updatedAt,
     bool checkpoint = false,
     bool confirmCheckpoint = false,
+    int? expectedRevision,
   }) async {
     final decoded = await _put(
       '/v1/libraries/$libraryId/progress/$workId',
@@ -450,6 +467,7 @@ final class FundusRemoteClient {
         // Stand zweimal gesendet soll einmal zählen, nicht zweimal in der
         // Historie stehen.
         'operation_id': operationId ?? FundusId.generate(),
+        'expected_revision': ?expectedRevision,
         'checkpoint': checkpoint,
         if (confirmCheckpoint) 'confirm_checkpoint': true,
       },
@@ -507,23 +525,47 @@ final class FundusRemoteClient {
     body: {'tags': tags},
   );
 
+  Future<void> saveNote({
+    required String libraryId,
+    required String workId,
+    required LibraryNote note,
+  }) => _post(
+    '/v1/libraries/$libraryId/annotations/$workId/notes',
+    body: {
+      'id': note.id,
+      'markdown': note.markdown,
+      'created_at': note.createdAt.toUtc().toIso8601String(),
+    },
+  );
+
   Future<void> saveRating({
     required String libraryId,
     required String workId,
     String? fileId,
     required int value,
+    DateTime? updatedAt,
   }) => _put(
     '/v1/libraries/$libraryId/annotations/$workId/rating',
-    body: {'file_id': ?fileId, 'value': value},
+    body: {
+      'file_id': ?fileId,
+      'value': value,
+      'updated_at': ?updatedAt?.toUtc().toIso8601String(),
+    },
   );
 
   Future<void> deleteRating({
     required String libraryId,
     required String workId,
     String? fileId,
+    DateTime? updatedAt,
   }) => _delete(
-    '/v1/libraries/$libraryId/annotations/$workId/rating'
-    '${fileId == null ? '' : '?file_id=${Uri.encodeQueryComponent(fileId)}'}',
+    Uri(
+      path: '/v1/libraries/$libraryId/annotations/$workId/rating',
+      queryParameters: <String, String>{
+        'file_id': ?fileId,
+        'updated_at': ?updatedAt?.toUtc().toIso8601String(),
+      },
+    ).toString(),
   );
 
   /// Die Listen der anderen Seite.
@@ -1112,6 +1154,9 @@ final class RemoteAnnotations {
     this.bookmarks = const [],
     this.highlights = const [],
     this.ratings = const [],
+    this.notes = const [],
+    this.supportsNoteIds = false,
+    this.supportsDeletions = false,
   });
 
   factory RemoteAnnotations.fromJson(Map<String, Object?> value) {
@@ -1131,8 +1176,23 @@ final class RemoteAnnotations {
       highlights: [
         for (final entry in listOf('highlights')) RemoteMark.fromJson(entry),
       ],
+      supportsNoteIds: value['note_ids'] == true,
+      supportsDeletions: value.containsKey('rating_deletions'),
+      notes: [
+        for (final entry in listOf('notes'))
+          if (entry['id'] is String && entry['markdown'] is String)
+            if (DateTime.tryParse('${entry['created_at']}')
+                case final DateTime date)
+              LibraryNote(
+                id: entry['id'] as String,
+                markdown: entry['markdown'] as String,
+                createdAt: date,
+              ),
+      ],
       ratings: [
         for (final entry in listOf('ratings')) RemoteRating.fromJson(entry),
+        for (final entry in listOf('rating_deletions'))
+          RemoteRating.fromJson(entry),
       ],
     );
   }
@@ -1141,6 +1201,9 @@ final class RemoteAnnotations {
   final List<RemoteMark> bookmarks;
   final List<RemoteMark> highlights;
   final List<RemoteRating> ratings;
+  final List<LibraryNote> notes;
+  final bool supportsNoteIds;
+  final bool supportsDeletions;
 }
 
 final class RemoteRating {

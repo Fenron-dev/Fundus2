@@ -14,6 +14,7 @@ final class PeerConnection {
     this.certificateFingerprint = '',
     this.libraryId = '',
     this.lastSyncAt,
+    this.lastAttemptAt,
     this.lastResult,
   });
 
@@ -24,6 +25,7 @@ final class PeerConnection {
     token: '${value['token'] ?? ''}',
     certificateFingerprint: '${value['certificate_sha256'] ?? ''}',
     libraryId: '${value['library_id'] ?? ''}',
+    lastAttemptAt: DateTime.tryParse('${value['last_attempt_at'] ?? ''}'),
     lastSyncAt: DateTime.tryParse('${value['last_sync_at'] ?? ''}'),
     lastResult: value['last_result'] is String
         ? value['last_result'] as String
@@ -43,7 +45,7 @@ final class PeerConnection {
   /// Which library over there answers for the vault open here. Learned on the
   /// first sync and kept, so later rounds do not have to ask again.
   final String libraryId;
-  final DateTime? lastSyncAt;
+  final DateTime? lastSyncAt, lastAttemptAt;
   final String? lastResult;
 
   Uri get baseUri => Uri.parse(baseUrl);
@@ -53,6 +55,7 @@ final class PeerConnection {
     String? baseUrl,
     String? libraryId,
     DateTime? lastSyncAt,
+    DateTime? lastAttemptAt,
     String? lastResult,
   }) => PeerConnection(
     serverId: serverId,
@@ -62,6 +65,7 @@ final class PeerConnection {
     certificateFingerprint: certificateFingerprint,
     libraryId: libraryId ?? this.libraryId,
     lastSyncAt: lastSyncAt ?? this.lastSyncAt,
+    lastAttemptAt: lastAttemptAt ?? this.lastAttemptAt,
     lastResult: lastResult ?? this.lastResult,
   );
 
@@ -72,6 +76,7 @@ final class PeerConnection {
     'token': token,
     'certificate_sha256': certificateFingerprint,
     'library_id': libraryId,
+    'last_attempt_at': ?lastAttemptAt?.toUtc().toIso8601String(),
     'last_sync_at': lastSyncAt?.toUtc().toIso8601String(),
     'last_result': lastResult,
   };

@@ -64,10 +64,7 @@ final class FundusCatalogueMirror {
     // Verbindungs-Timeouts zu erreichen. Der Vollabzug ist in diesem Fall die
     // einzige benötigte Antwort; ab dem zweiten Lauf greift der Delta-Index.
     final known = await library.loadMirrorState(sourceId);
-    if (known.isEmpty &&
-        library
-            .listWorks(includeMissing: true)
-            .every((work) => work.sourceId != sourceId)) {
+    if (known.isEmpty && !library.hasSourceWorks(sourceId)) {
       final report = await _full();
       // The server remembers the hashes while producing the full response,
       // so this follow-up is cheap. Persisting them keeps the next run a true
@@ -124,13 +121,12 @@ final class FundusCatalogueMirror {
       final slice = changed.skip(start).take(_batch);
       works.addAll(await client.catalogue(libraryId, ids: slice));
     }
-    final report = library.mirrorRemoteCatalogue(
+    final report = await library.applyCatalogue(
       sourceId: sourceId,
       works: works,
       // The rest of the catalogue is unchanged, not gone: without this the
       // works that were not fetched would be marked missing.
       keepIds: index.keys.toSet(),
-      reconcileContentUpdates: false,
     );
     await _publicationUpdates();
     await library.saveMirrorState(sourceId, index);
@@ -142,10 +138,9 @@ final class FundusCatalogueMirror {
   /// most of it has changed anyway.
   Future<RemoteMirrorReport> _full([Map<String, String>? index]) async {
     final works = await client.catalogue(libraryId);
-    final report = library.mirrorRemoteCatalogue(
+    final report = await library.applyCatalogue(
       sourceId: sourceId,
       works: works,
-      reconcileContentUpdates: false,
     );
     await _publicationUpdates();
     if (index != null) await library.saveMirrorState(sourceId, index);
@@ -177,14 +172,11 @@ final class FundusCatalogueMirror {
       await library.loadMirrorState('$sourceId-cover-retry'),
     );
     final now = DateTime.now().millisecondsSinceEpoch;
-    final known = {
-      for (final work in library.listWorks())
-        if (work.coverPath != null) work.id,
-    };
+    final missing = library.missingRemoteCovers(sourceId).toSet();
     final pending = [
       for (final work in works)
         if (work.hasCover &&
-            !known.contains(work.id) &&
+            missing.contains(work.id) &&
             now >= (int.tryParse(retry[work.id] ?? '') ?? 0))
           work,
     ];

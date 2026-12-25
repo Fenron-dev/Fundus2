@@ -25,7 +25,9 @@ final class PlayerRemoteControl implements FundusRemoteControl {
   @override
   FundusRemoteState state() {
     final work = player.work;
-    if (work == null) return FundusRemoteState.idle;
+    if (work == null || library.library?.isPrimaryProfile == false) {
+      return FundusRemoteState.idle;
+    }
     return FundusRemoteState(
       libraryId: _libraryId,
       workId: work.id,
@@ -39,7 +41,9 @@ final class PlayerRemoteControl implements FundusRemoteControl {
 
   @override
   Future<bool> playWork(String libraryId, String workId) async {
-    if (libraryId != _libraryId) return false;
+    if (libraryId != _libraryId || library.library?.isPrimaryProfile == false) {
+      return false;
+    }
     final work = library.workById(workId);
     if (work == null) return false;
     await play(work);
@@ -48,15 +52,17 @@ final class PlayerRemoteControl implements FundusRemoteControl {
 
   @override
   Future<void> command(FundusRemoteAction action, {Duration? position}) =>
-      switch (action) {
-        FundusRemoteAction.pause => player.pause(),
-        FundusRemoteAction.resume =>
-          player.isPlaybackRequested ? Future.value() : player.playOrPause(),
-        FundusRemoteAction.seek => player.seek(position ?? Duration.zero),
-        FundusRemoteAction.skipForward => player.skipForward(),
-        FundusRemoteAction.skipBackward => player.skipBackward(),
-        FundusRemoteAction.next => player.next(),
-        FundusRemoteAction.previous => player.previous(),
-        FundusRemoteAction.stop => player.close(),
-      };
+      library.library?.isPrimaryProfile == false
+      ? Future.value()
+      : switch (action) {
+          FundusRemoteAction.pause => player.pause(),
+          FundusRemoteAction.resume =>
+            player.isPlaybackRequested ? Future.value() : player.playOrPause(),
+          FundusRemoteAction.seek => player.seek(position ?? Duration.zero),
+          FundusRemoteAction.skipForward => player.skipForward(),
+          FundusRemoteAction.skipBackward => player.skipBackward(),
+          FundusRemoteAction.next => player.next(),
+          FundusRemoteAction.previous => player.previous(),
+          FundusRemoteAction.stop => player.close(),
+        };
 }

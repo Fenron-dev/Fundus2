@@ -254,6 +254,9 @@ class _SearchFieldState extends State<_SearchField> {
     }
     return TextField(
       controller: _controller,
+      onSubmitted: (value) {
+        if (value.trim().isNotEmpty) scope.navigation.go(const SearchRoute());
+      },
       onChanged: (value) => scope.setFilter(scope.filter.copyWith(text: value)),
       decoration: InputDecoration(
         hintText: 'Suchen in dieser Ansicht …',

@@ -30,6 +30,11 @@ android {
         versionName = flutter.versionName
     }
 
+    // Only the explicit direct-access preview needs broad storage rights.
+    if (System.getenv("FUNDUS_DIRECT_STORAGE") == "true") {
+        sourceSets.getByName("release").manifest.srcFile("src/direct/AndroidManifest.xml")
+    }
+
     val previewStoreFile = System.getenv("FUNDUS_ANDROID_STORE_FILE")
     val previewStorePassword = System.getenv("FUNDUS_ANDROID_STORE_PASSWORD")
     val previewKeyAlias = System.getenv("FUNDUS_ANDROID_KEY_ALIAS")

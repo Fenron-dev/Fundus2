@@ -28,6 +28,41 @@ class LibraryController extends ChangeNotifier {
   int _openGeneration = 0;
   String? _error;
   List<WorkView> _works = const [];
+  Map<String, int> _byId = const {};
+  String profileName = 'Standard';
+  Future<void> switchProfile(String id) async {
+    final old = _library;
+    if (old == null || _status != LibraryStatus.ready || _recovering) {
+      throw StateError('Die Bibliothek ist beschäftigt.');
+    }
+    final names = await old.profiles();
+    if (!names.containsKey(id) || !identical(old, _library)) {
+      throw StateError('Profil nicht verfügbar.');
+    }
+    if (id == old.profileId) {
+      profileName = names[id]!;
+      notifyListeners();
+      return;
+    }
+    final next = await FundusLibrary.open(old.root, profileId: id);
+    try {
+      final snapshot = await next.catalogueSnapshot();
+      if (_disposed ||
+          !identical(old, _library) ||
+          _status != LibraryStatus.ready) {
+        throw StateError('Bibliothek gewechselt.');
+      }
+      _install(snapshot.works, snapshot.publicTags, snapshot.sources);
+    } catch (_) {
+      await next.shutdown();
+      rethrow;
+    }
+    _library = next;
+    profileName = names[id]!;
+    notifyListeners();
+    await old.shutdown();
+  }
+
   List<LibrarySource> _sources = const [];
   LibraryIndexEvent? _scanProgress;
   LibraryIndexEvent? _lastResult;
@@ -222,6 +257,17 @@ class LibraryController extends ChangeNotifier {
 
   Future<void> _openNow(Directory root, {required bool createIfMissing}) async {
     final generation = ++_openGeneration;
+    bool stale() => _disposed || generation != _openGeneration;
+    void failed() {
+      unawaited(_library?.shutdown());
+      _library = null;
+      _works = const [];
+      _raw = {};
+      _publicTags = {};
+      _sources = const [];
+      _countWorks();
+    }
+
     _status = LibraryStatus.opening;
     _error = null;
     // Conflicts belong to the vault that produced them. Never offer one after
@@ -229,10 +275,10 @@ class LibraryController extends ChangeNotifier {
     _metadataConflicts = const [];
     notifyListeners();
     try {
-      if (!await _answers(root) && !createIfMissing) {
-        _library = null;
-        _works = const [];
-        _sources = const [];
+      final answers = await _answers(root);
+      if (stale()) return;
+      if (!answers && !createIfMissing) {
+        failed();
         _error = _unreachableMessage(root);
         _status = LibraryStatus.failed;
         notifyListeners();
@@ -245,7 +291,8 @@ class LibraryController extends ChangeNotifier {
           _library!.root.path == root.path &&
           _library!.isUsable) {
         _metadataConflicts = await _library!.loadPendingMetadataConflicts();
-        _reload();
+        await _reloadInBackground();
+        if (stale()) return;
         _status = LibraryStatus.ready;
         notifyListeners();
         return;
@@ -263,20 +310,33 @@ class LibraryController extends ChangeNotifier {
         return;
       }
       await _library?.shutdown();
+      if (stale()) {
+        await opened.shutdown();
+        return;
+      }
+      _works = const [];
+      _raw = {};
+      _byId = const {};
       _library = opened;
+      profileName = 'Standard';
+      try {
+        profileName =
+            (await opened.profiles())[opened.profileId] ?? profileName;
+      } on Object {
+        /* optional profile labels */
+      }
       _metadataConflicts = await opened.loadPendingMetadataConflicts();
-      _reload();
+      await _reloadInBackground();
+      if (stale()) return;
       _status = LibraryStatus.ready;
     } on TimeoutException {
-      _library = null;
-      _works = const [];
-      _sources = const [];
+      if (stale()) return;
+      failed();
       _error = _unreachableMessage(root);
       _status = LibraryStatus.failed;
     } on Object catch (failure) {
-      _library = null;
-      _works = const [];
-      _sources = const [];
+      if (stale()) return;
+      failed();
       _error = failure is FileSystemException
           ? failure.message
           : failure.toString();
@@ -308,7 +368,10 @@ class LibraryController extends ChangeNotifier {
     _scanToken?.cancel();
     unawaited(_library?.shutdown());
     _library = null;
+    _raw = {};
+    _publicTags = {};
     _works = const [];
+    _countWorks();
     _sources = const [];
     _metadataConflicts = const [];
     _status = LibraryStatus.idle;
@@ -364,7 +427,7 @@ class LibraryController extends ChangeNotifier {
             _metadataConflicts = merged.values.toList();
             await library.savePendingMetadataConflicts(_metadataConflicts);
           }
-          _reload();
+          await _reloadInBackground();
         }
         final now = DateTime.now();
         if (!settled &&
@@ -467,7 +530,7 @@ class LibraryController extends ChangeNotifier {
       _metadataConflicts = merged.values.toList(growable: false);
       await library.savePendingMetadataConflicts(_metadataConflicts);
     }
-    _reload();
+    await _reloadInBackground();
     notifyListeners();
     return report;
   }
@@ -496,8 +559,13 @@ class LibraryController extends ChangeNotifier {
   void refreshWork(String workId) {
     final library = _library;
     if (library == null) return;
-    final index = _works.indexWhere((work) => work.id == workId);
+    final index = _byId[workId] ?? -1;
     final summary = library.workSummary(workId);
+    if (summary != null) {
+      _raw[workId] = summary;
+    } else {
+      _raw.remove(workId);
+    }
     if (summary == null) {
       if (index < 0) return;
       final rest = [..._works]..removeAt(index);
@@ -524,6 +592,11 @@ class LibraryController extends ChangeNotifier {
       notifyListeners();
       return;
     }
+    final recount =
+        index < 0 ||
+        _works[index].kind != view.kind ||
+        _works[index].summary.sourceId != view.summary.sourceId ||
+        _works[index].summary.sourcePath != view.summary.sourcePath;
     final next = [..._works];
     if (index < 0) {
       next.add(view);
@@ -531,15 +604,13 @@ class LibraryController extends ChangeNotifier {
       next[index] = view;
     }
     _works = List.unmodifiable(next);
-    _countWorks();
+    if (recount) _countWorks();
     notifyListeners();
   }
 
   WorkView? workById(String id) {
-    for (final work in _works) {
-      if (work.id == id) return work;
-    }
-    return null;
+    final index = _byId[id];
+    return index == null || index >= _works.length ? null : _works[index];
   }
 
   /// Reopens a failed active handle without changing the user's selection.
@@ -555,6 +626,7 @@ class LibraryController extends ChangeNotifier {
       if (!await _answers(previous.root)) return false;
       final opened = await FundusLibrary.open(
         previous.root,
+        profileId: previous.profileId,
       ).timeout(reachTimeout);
       if (_disposed || !identical(_library, previous)) {
         await opened.shutdown();
@@ -563,7 +635,7 @@ class LibraryController extends ChangeNotifier {
       _library = opened;
       await previous.shutdown();
       onHandleRecovered?.call(opened);
-      _reload();
+      await _reloadInBackground();
       _status = LibraryStatus.ready;
       _error = null;
       FundusLog.instance.info('library.recovered');
@@ -579,16 +651,59 @@ class LibraryController extends ChangeNotifier {
     }
   }
 
+  int _catalogueVersion = 0;
+  Map<String, LibraryWorkSummary> _raw = {};
+  Set<String> _publicTags = {};
+
+  /// Lock immediately using the most recent snapshot, without SMB I/O.
+  void applyVisibility() {
+    if (_library == null) return;
+    _install(_raw.values.toList(), _publicTags, _sources);
+    notifyListeners();
+  }
+
+  Future<void> _reloadInBackground() async {
+    final vault = _library;
+    if (vault == null) return;
+    final version = ++_catalogueVersion;
+    final data = await vault.catalogueSnapshot();
+    if (_disposed ||
+        !identical(vault, _library) ||
+        version != _catalogueVersion) {
+      return;
+    }
+    _install(data.works, data.publicTags, data.sources);
+  }
+
+  Future<void> refreshAsync() async {
+    await _reloadInBackground();
+    if (!_disposed) notifyListeners();
+  }
+
   void _reload() {
+    _catalogueVersion++;
     final library = _library;
     if (library == null) return;
     // `includeMissing` on purpose: a file that is gone is a state to show, not
     // a row to hide — the origin mark says "nicht erreichbar" and the work
     // keeps its notes, rating and progress.
+    _install(
+      library.listWorks(includeMissing: true),
+      library.listTags().toSet(),
+      library.listSources(),
+    );
+  }
+
+  void _install(
+    List<LibraryWorkSummary> summaries,
+    Set<String> tags,
+    List<LibrarySource> sources,
+  ) {
+    _raw = {for (final work in summaries) work.id: work};
+    _publicTags = tags;
     final gate = hides;
-    final publicTags = includeProtectedTags ? null : library.listTags().toSet();
-    _works = library
-        .listWorks(includeMissing: true)
+    final publicTags = includeProtectedTags ? null : tags;
+    _works = summaries
         .map(
           (work) => publicTags == null
               ? work
@@ -601,12 +716,13 @@ class LibraryController extends ChangeNotifier {
         .map(WorkView.fromSummary)
         .where((work) => gate == null || !gate(work))
         .toList(growable: false);
-    _sources = library.listSources();
+    _sources = sources;
     _scanProgress = null;
     _countWorks();
   }
 
   void _countWorks() {
+    _byId = {for (var i = 0; i < _works.length; i++) _works[i].id: i};
     final byType = <String, int>{};
     final bySource = <String, int>{};
     final bySourceType = <String, Map<String, int>>{};

@@ -364,7 +364,7 @@ class PeerLibraries extends ChangeNotifier {
           vault.setSourceReachable(source.id, reachable: false);
         }
       }
-      library.refresh();
+      await library.refreshAsync();
       // Erreichbar: eine spätere Suche darf wieder stattfinden, falls dieser
       // Server noch einmal umzieht.
       _searched.remove(peer.serverId);
@@ -380,7 +380,7 @@ class PeerLibraries extends ChangeNotifier {
         return true;
       }
       _failure = error.message;
-      _markUnreachable(peer, refused: error.statusCode == 401);
+      await _markUnreachable(peer, refused: error.statusCode == 401);
       return false;
     } on RemoteWorkIdCollision catch (error) {
       discovery.close();
@@ -391,20 +391,20 @@ class PeerLibraries extends ChangeNotifier {
       _failure =
           'Katalog-Konflikt bei „${peer.name}": Werk ${error.workId} '
           'gehört bereits zu „${error.existingSourceId}".';
-      library.refresh();
+      await library.refreshAsync();
       return false;
     } on RemoteFileIdCollision catch (error) {
       discovery.close();
       _failure =
           'Katalog-Konflikt bei „${peer.name}": Datei ${error.fileId} '
           'gehört bereits zu „${error.existingSourceId}".';
-      library.refresh();
+      await library.refreshAsync();
       return false;
     } on Object catch (error) {
       discovery.close();
       if (mayRelocate && await _relocate(peer, mirror: mirror)) return true;
       _failure = 'Die Verbindung zu „${peer.name}" kam nicht zustande: $error';
-      _markUnreachable(peer, refused: false);
+      await _markUnreachable(peer, refused: false);
       return false;
     }
   }
@@ -422,7 +422,7 @@ class PeerLibraries extends ChangeNotifier {
     for (final peer in settings.peers) {
       await _open(peer, mirror: true);
     }
-    library.refresh();
+    await library.refreshAsync();
     _busy = false;
     notifyListeners();
   }
@@ -577,7 +577,7 @@ class PeerLibraries extends ChangeNotifier {
       await entry.close();
       library.library?.setSourceReachable(entry.sourceId, reachable: false);
     }
-    library.refresh();
+    await library.refreshAsync();
     if (_connected.isEmpty) _stopPulse();
     notifyListeners();
   }
@@ -601,7 +601,7 @@ class PeerLibraries extends ChangeNotifier {
       library.library?.dropSource(sourceId);
     }
     await settings.forgetPeer(serverId);
-    library.refresh();
+    await library.refreshAsync();
     notifyListeners();
   }
 
@@ -624,7 +624,10 @@ class PeerLibraries extends ChangeNotifier {
     super.dispose();
   }
 
-  void _markUnreachable(PeerConnection peer, {required bool refused}) {
+  Future<void> _markUnreachable(
+    PeerConnection peer, {
+    required bool refused,
+  }) async {
     final entries = _connected.values
         .where((entry) => entry.peer.serverId == peer.serverId)
         .toList(growable: false);
@@ -638,7 +641,7 @@ class PeerLibraries extends ChangeNotifier {
       if (entries.any(
         (entry) => entry.connection == FundusConnectionState.connected,
       )) {
-        library.refresh();
+        await library.refreshAsync();
         return;
       }
     }
@@ -648,7 +651,7 @@ class PeerLibraries extends ChangeNotifier {
         library.library?.setSourceReachable(source.id, reachable: false);
       }
     }
-    library.refresh();
+    await library.refreshAsync();
   }
 
   /// Asks every connected machine whether it is still there.

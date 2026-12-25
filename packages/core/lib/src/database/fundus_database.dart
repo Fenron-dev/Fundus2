@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:sqlite3/sqlite3.dart';
+import 'package:crypto/crypto.dart';
 
 import '../import/abs_importer.dart';
 import '../import/document_importer.dart';
@@ -28,6 +29,9 @@ import '../publication/publication_manifest.dart';
 import '../scan/library_scanner.dart';
 import '../scan/audio_technical_metadata.dart';
 import '../video/video_metadata.dart';
+
+part 'schema_migrations.dart';
+part 'schema_tables.dart';
 
 void _probeFileWorker(({String path, SendPort replyTo}) request) {
   Database? database;
@@ -258,9 +262,18 @@ final class WorkMetadataOrigin {
 }
 
 final class FundusDatabase {
-  FundusDatabase._(this._database);
+  FundusDatabase._(this._database, [this.profileId = 'default']) {
+    _database.createFunction(
+      functionName: 'fundus_user',
+      argumentCount: const AllowedArgumentCount(0),
+      deterministic: true,
+      function: (_) => profileId,
+    );
+  }
+  // Fixed for the lifetime of the connection, including delayed writes.
+  final String profileId;
 
-  static const schemaVersion = 28;
+  static const schemaVersion = 29;
 
   /// How much progress history one work keeps.
   ///
@@ -290,13 +303,21 @@ final class FundusDatabase {
   int _transactionDepth = 0;
   int _savepointCounter = 0;
 
-  factory FundusDatabase.openFile(File file, {bool readOnly = false}) {
+  factory FundusDatabase.openFile(
+    File file, {
+    bool readOnly = false,
+    String profileId = 'default',
+  }) {
+    if (!FundusId.isSafe(profileId)) {
+      throw const FormatException('Ungültiges Profil.');
+    }
     if (!readOnly) file.parent.createSync(recursive: true);
     final instance = FundusDatabase._(
       sqlite3.open(
         file.path,
         mode: readOnly ? OpenMode.readOnly : OpenMode.readWriteCreate,
       ),
+      profileId,
     );
     instance._initialize(readOnly: readOnly);
     return instance;
@@ -1268,9 +1289,9 @@ final class FundusDatabase {
       INSERT INTO files (
         id, source_id, path, filename, extension, size, mime_type,
         file_modified_at, indexed_at, status, container, audio_codec,
-        codec_profile, audio_channels, sample_rate_hz, video_episode_json
+        codec_profile, audio_channels, sample_rate_hz, video_episode_json, duration_ms
       ) VALUES (?, '$localSourceId', ?, ?, ?, ?, ?, ?, ?, 'available',
-                ?, ?, ?, ?, ?, ?)
+                ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(source_id, path) DO UPDATE SET
         filename = excluded.filename,
         extension = excluded.extension,
@@ -1282,6 +1303,8 @@ final class FundusDatabase {
         audio_channels = excluded.audio_channels,
         sample_rate_hz = excluded.sample_rate_hz,
         video_episode_json = excluded.video_episode_json,
+        duration_ms = CASE WHEN excluded.duration_ms IS NOT NULL THEN excluded.duration_ms
+          WHEN files.size=excluded.size AND files.file_modified_at=excluded.file_modified_at THEN files.duration_ms END,
         file_modified_at = excluded.file_modified_at,
         indexed_at = excluded.indexed_at,
         status = 'available',
@@ -1304,6 +1327,7 @@ final class FundusDatabase {
         file.videoEpisode == null
             ? null
             : jsonEncode(videoEpisodeToJson(file.videoEpisode!)),
+        file.videoLength?.inMilliseconds,
       ],
     );
     if (existing.isNotEmpty &&
@@ -1602,8 +1626,9 @@ final class FundusDatabase {
   void setFavourite({
     required String workId,
     required bool favourite,
-    String userId = 'default',
+    String? userId,
   }) {
+    userId ??= profileId;
     if (!favourite) {
       _database.execute(
         'DELETE FROM favourites WHERE work_id = ? AND user_id = ?',
@@ -1619,7 +1644,8 @@ final class FundusDatabase {
   }
 
   /// The files of a work somebody has marked as done.
-  Set<String> finishedFiles(String workId, {String userId = 'default'}) {
+  Set<String> finishedFiles(String workId, {String? userId}) {
+    userId ??= profileId;
     if (!tableExists('watched_files')) return const {};
     final rows = _database.select(
       'SELECT file_id FROM watched_files '
@@ -1634,8 +1660,9 @@ final class FundusDatabase {
     required String workId,
     required String fileId,
     required bool finished,
-    String userId = 'default',
+    String? userId,
   }) {
+    userId ??= profileId;
     if (!finished) {
       _database.execute(
         'DELETE FROM watched_files '
@@ -1769,7 +1796,8 @@ final class FundusDatabase {
   /// man zur Hälfte, hört dazwischen eine andere und kommt zurück. Ein Stand
   /// pro Werk vergisst dabei jedes Mal die andere Folge.
   Map<String, ({double position, double? total, DateTime updatedAt})>
-  filePositions(String workId, {String userId = 'default'}) {
+  filePositions(String workId, {String? userId}) {
+    userId ??= profileId;
     if (!tableExists('file_progress')) return const {};
     final rows = _database.select(
       'SELECT file_id, position, total, updated_at FROM file_progress '
@@ -1794,9 +1822,10 @@ final class FundusDatabase {
     required String fileId,
     required double position,
     double? total,
-    String userId = 'default',
+    String? userId,
     DateTime? updatedAt,
   }) {
+    userId ??= profileId;
     if (!tableExists('file_progress')) return;
     _database.execute(
       'INSERT INTO file_progress (work_id, file_id, user_id, position, '
@@ -1821,8 +1850,9 @@ final class FundusDatabase {
   void clearFilePosition({
     required String workId,
     required String fileId,
-    String userId = 'default',
+    String? userId,
   }) {
+    userId ??= profileId;
     if (!tableExists('file_progress')) return;
     _database.execute(
       'DELETE FROM file_progress WHERE work_id = ? AND file_id = ? '
@@ -2226,6 +2256,22 @@ final class FundusDatabase {
   LibraryWorkSummary? workSummary(String workId) =>
       _selectWorks(includeMissing: true, workId: workId).firstOrNull;
 
+  /// Journal labels need no artwork, progress, tag or file joins.
+  Map<String, String> workTitles(List<String> ids) {
+    final titles = <String, String>{};
+    for (var offset = 0; offset < ids.length; offset += 400) {
+      final batch = ids.skip(offset).take(400).toList();
+      final placeholders = List.filled(batch.length, '?').join(',');
+      for (final row in _database.select(
+        'SELECT id, title FROM works WHERE id IN ($placeholders)',
+        batch,
+      )) {
+        titles[row['id'] as String] = row['title'] as String;
+      }
+    }
+    return titles;
+  }
+
   List<LibraryWorkSummary> listWorks({bool includeMissing = false}) =>
       _selectWorks(includeMissing: includeMissing);
 
@@ -2245,7 +2291,7 @@ final class FundusDatabase {
              END AS cover_path,
              cover.path AS folder_cover_path,
              (SELECT 1 FROM favourites f
-               WHERE f.work_id = w.id AND f.user_id = 'default')
+               WHERE f.work_id = w.id AND f.user_id = fundus_user())
                AS is_favourite,
              w.backdrop_path AS backdrop_path,
              progress.numeric_value AS progress_position,
@@ -2272,7 +2318,7 @@ final class FundusDatabase {
       LEFT JOIN files cover ON cover.id = w.cover_file_id
         AND cover.status = 'available'
       LEFT JOIN progress ON progress.work_id = w.id
-        AND progress.user_id = 'default'
+        AND progress.user_id = fundus_user()
       LEFT JOIN work_files progress_file ON progress_file.work_id = w.id
         AND progress_file.file_id = progress.file_id
         AND progress_file.role = 'content'
@@ -2647,8 +2693,9 @@ final class FundusDatabase {
     required DateTime endedAt,
     required int secondsPlayed,
     required String deviceId,
-    String userId = 'default',
+    String? userId,
   }) {
+    userId ??= profileId;
     if (!tableExists('play_events') || secondsPlayed <= 0) return;
     _database.execute(
       'INSERT INTO play_events (id, work_id, started_at, ended_at, '
@@ -2674,8 +2721,9 @@ final class FundusDatabase {
     required DateTime until,
     Set<String> excludedWorkIds = const {},
     int topCount = 10,
-    String userId = 'default',
+    String? userId,
   }) {
+    userId ??= profileId;
     if (!tableExists('play_events')) {
       return UsageSummary(from: from, until: until);
     }
@@ -2820,14 +2868,14 @@ final class FundusDatabase {
   LibraryPlaybackProgress? loadProgress(String workId) {
     final rows = _database.select(
       'SELECT * FROM progress WHERE work_id = ? AND user_id = ?',
-      [workId, 'default'],
+      [workId, profileId],
     );
     if (rows.isEmpty) return null;
     final row = rows.first;
     final latestRevision = _database.select(
       'SELECT snapshot_json FROM progress_revisions '
       'WHERE work_id = ? AND user_id = ? AND revision = ? LIMIT 1',
-      [workId, 'default', row['revision']],
+      [workId, profileId, row['revision']],
     );
     var checkpoint = false;
     var deviceName = '';
@@ -2873,10 +2921,8 @@ final class FundusDatabase {
   /// One per work and user: the newest unanswered question replaces an older
   /// one, because being asked about three stale positions from last month is
   /// not being asked a question, it is being made to do bookkeeping.
-  void recordProgressChoice(
-    LibraryProgressChoice choice, {
-    String userId = 'default',
-  }) {
+  void recordProgressChoice(LibraryProgressChoice choice, {String? userId}) {
+    userId ??= profileId;
     _database.execute(
       '''
       INSERT INTO progress_choices (
@@ -2907,10 +2953,8 @@ final class FundusDatabase {
   }
 
   /// The open question for this work, if there is one.
-  LibraryProgressChoice? progressChoice(
-    String workId, {
-    String userId = 'default',
-  }) {
+  LibraryProgressChoice? progressChoice(String workId, {String? userId}) {
+    userId ??= profileId;
     final rows = _database.select(
       'SELECT * FROM progress_choices WHERE work_id = ? AND user_id = ?',
       [workId, userId],
@@ -2953,18 +2997,46 @@ final class FundusDatabase {
   /// zwischen „das Regal ist gleich aktuell" und anderthalb Minuten Warten.
   List<({String workId, DateTime updatedAt})> progressChangedSince(
     DateTime? since, {
-    String userId = 'default',
+    String? userId,
     int limit = 500,
   }) {
+    userId ??= profileId;
     final rows = _database.select(
       'SELECT work_id, updated_at FROM progress '
       'WHERE user_id = ? AND updated_at > ? '
-      'ORDER BY updated_at DESC LIMIT ?',
+      'ORDER BY updated_at ASC, work_id LIMIT ?',
       [userId, since?.toUtc().millisecondsSinceEpoch ?? 0, limit],
     );
     return [
       for (final row in rows)
         (
+          workId: row['work_id'] as String,
+          updatedAt: DateTime.fromMillisecondsSinceEpoch(
+            row['updated_at'] as int,
+            isUtc: true,
+          ),
+        ),
+    ];
+  }
+
+  /// The revision row ID is monotonic even for offline writes that arrive
+  /// with old timestamps. Pruning always retains each work's latest revision.
+  List<({int cursor, String workId, DateTime updatedAt})> progressPage(
+    int after, {
+    int limit = 25,
+  }) {
+    final rows = _database.select(
+      '''
+      SELECT r.id AS cursor, p.work_id, p.updated_at FROM progress_revisions r
+      JOIN progress p ON p.work_id=r.work_id AND p.user_id=r.user_id AND p.revision=r.revision
+      WHERE r.user_id=fundus_user() AND r.id>? ORDER BY r.id LIMIT ?
+    ''',
+      [after, limit],
+    );
+    return [
+      for (final row in rows)
+        (
+          cursor: row['cursor'] as int,
           workId: row['work_id'] as String,
           updatedAt: DateTime.fromMillisecondsSinceEpoch(
             row['updated_at'] as int,
@@ -2981,7 +3053,76 @@ final class FundusDatabase {
   /// abzugleichen ist eine Anfrage, deren Antwort feststeht. Bei zehntausend
   /// Werken sind das zehntausend Anfragen für nichts, und genau daran ist der
   /// erste Abgleich nach dem Koppeln erstickt.
-  Set<String> worksWorthSyncing({String userId = 'default'}) {
+  /// Compare exactly the personal records covered by the peer protocol.
+  /// Only digests leave the database worker, never private note contents.
+  Map<String, int> votesByWork() {
+    if (!tableExists('ratings')) return {};
+    return {
+      for (final row in _database.select(
+        'SELECT work_id,SUM(value) AS score FROM ratings WHERE user_id=? GROUP BY work_id',
+        [profileId],
+      ))
+        row['work_id'] as String: row['score'] as int,
+    };
+  }
+
+  Map<String, List<String>> missingContentFiles() {
+    final result = <String, List<String>>{};
+    for (final row in _database.select('''
+      SELECT wf.work_id,f.filename FROM work_files wf
+      JOIN files f ON f.id=wf.file_id WHERE wf.role='content' AND f.status='missing'
+      ''')) {
+      (result[row['work_id'] as String] ??= []).add(row['filename'] as String);
+    }
+    return result;
+  }
+
+  Map<String, String> syncDigests() {
+    final items = <String, List<String>>{};
+    for (final table in [
+      'progress',
+      'bookmarks',
+      'notes',
+      'ratings',
+      'rating_deletions',
+    ]) {
+      if (!tableExists(table)) continue;
+      for (final row in _database.select(
+        'SELECT * FROM $table WHERE user_id=?',
+        [profileId],
+      )) {
+        if (row['work_id'] case final String id) {
+          (items[id] ??= []).add(jsonEncode([table, ...row.values]));
+        }
+      }
+    }
+    return {
+      for (final e in items.entries)
+        e.key: sha256
+            .convert(utf8.encode(jsonEncode(e.value..sort())))
+            .toString(),
+    };
+  }
+
+  Set<String> worksInSources(Set<String> ids, Set<String> sources) {
+    if (ids.isEmpty || sources.isEmpty) return {};
+    final result = <String>{};
+    final candidates = ids.toList();
+    for (var i = 0; i < candidates.length; i += 400) {
+      final batch = candidates.skip(i).take(400).toList();
+      final placeholders = List.filled(batch.length, '?').join(',');
+      for (final row in _database.select(
+        'SELECT id,source_id FROM works WHERE id IN ($placeholders)',
+        batch,
+      )) {
+        if (sources.contains(row['source_id'])) result.add(row['id'] as String);
+      }
+    }
+    return result;
+  }
+
+  Set<String> worksWorthSyncing({String? userId}) {
+    userId ??= profileId;
     final found = <String>{};
     void collect(String sql, [List<Object?> values = const []]) {
       for (final row in _database.select(sql, values)) {
@@ -3002,6 +3143,13 @@ final class FundusDatabase {
       userId,
     ]);
     collect('SELECT DISTINCT work_id FROM work_tags');
+    for (final table in ['ratings', 'rating_deletions']) {
+      if (tableExists(table)) {
+        collect('SELECT DISTINCT work_id FROM $table WHERE user_id = ?', [
+          userId,
+        ]);
+      }
+    }
     if (tableExists('highlights')) {
       collect('SELECT DISTINCT work_id FROM highlights WHERE user_id = ?', [
         userId,
@@ -3016,7 +3164,8 @@ final class FundusDatabase {
   }
 
   /// Every work that has an open question, for the one place that lists them.
-  List<String> worksWithProgressChoices({String userId = 'default'}) {
+  List<String> worksWithProgressChoices({String? userId}) {
+    userId ??= profileId;
     final rows = _database.select(
       'SELECT work_id FROM progress_choices WHERE user_id = ? '
       'ORDER BY recorded_at DESC',
@@ -3025,7 +3174,8 @@ final class FundusDatabase {
     return [for (final row in rows) row['work_id'] as String];
   }
 
-  void clearProgressChoice(String workId, {String userId = 'default'}) {
+  void clearProgressChoice(String workId, {String? userId}) {
+    userId ??= profileId;
     _database.execute(
       'DELETE FROM progress_choices WHERE work_id = ? AND user_id = ?',
       [workId, userId],
@@ -3049,7 +3199,7 @@ final class FundusDatabase {
       '''
       SELECT revision, operation_id, snapshot_json, created_at
       FROM progress_revisions
-      WHERE work_id = ? AND user_id = 'default' AND json_valid(snapshot_json)
+      WHERE work_id = ? AND user_id = fundus_user() AND json_valid(snapshot_json)
       ORDER BY revision DESC
       LIMIT ?
       ''',
@@ -3075,7 +3225,7 @@ final class FundusDatabase {
             ORDER BY revision DESC
           ) AS device_rank
         FROM progress_revisions
-        WHERE work_id = ? AND user_id = 'default'
+        WHERE work_id = ? AND user_id = fundus_user()
           AND CASE WHEN json_valid(snapshot_json)
             THEN json_extract(snapshot_json, '$.checkpoint') = 1
             ELSE 0 END
@@ -3099,7 +3249,7 @@ final class FundusDatabase {
       '''
       SELECT revision, operation_id, snapshot_json, created_at
       FROM progress_revisions
-      WHERE work_id = ? AND user_id = 'default' AND revision = ?
+      WHERE work_id = ? AND user_id = fundus_user() AND revision = ?
         AND json_valid(snapshot_json)
       ''',
       [workId, revision],
@@ -3241,7 +3391,7 @@ final class FundusDatabase {
           numeric_value, position_key, position_label, chapter_id, element_id,
           scroll_offset, total, finished, revision,
           updated_at, device_id, operation_id
-        ) VALUES (?, 'default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, fundus_user(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(work_id, user_id) DO UPDATE SET
           file_id = excluded.file_id,
           position_kind = excluded.position_kind,
@@ -3282,7 +3432,7 @@ final class FundusDatabase {
         '''
         INSERT INTO progress_revisions (
           work_id, user_id, revision, operation_id, snapshot_json, created_at
-        ) VALUES (?, 'default', ?, ?, ?, ?)
+        ) VALUES (?, fundus_user(), ?, ?, ?, ?)
         ''',
         [workId, revision, operationId, snapshot, now],
       );
@@ -3300,10 +3450,11 @@ final class FundusDatabase {
   /// created after it.
   void _pruneProgressRevisions({
     String? workId,
-    String userId = 'default',
+    String? userId,
     required int now,
     int? rememberSince,
   }) {
+    userId ??= profileId;
     final rows = _database.select(
       '''
       WITH facts AS (
@@ -3368,16 +3519,20 @@ final class FundusDatabase {
 
   PlaybackSession savePlaybackSession(
     PlaybackSession session, {
-    String userId = 'default',
+    String? userId,
     String deviceId = 'desktop-local',
     int? expectedRevision,
   }) {
+    userId ??= profileId;
     session.validate();
     return transaction(() {
       final previous = _database.select(
-        'SELECT revision FROM playback_sessions WHERE id = ?',
+        'SELECT revision, user_id FROM playback_sessions WHERE id = ?',
         [session.id],
       );
+      if (previous.isNotEmpty && previous.first['user_id'] != userId) {
+        throw StateError('Sitzung gehört einem anderen Profil.');
+      }
       final revision = previous.isEmpty
           ? 1
           : (previous.first['revision'] as int) + 1;
@@ -3441,14 +3596,15 @@ final class FundusDatabase {
 
   PlaybackSession? loadPlaybackSession(String sessionId) {
     final rows = _database.select(
-      'SELECT * FROM playback_sessions WHERE id = ?',
+      'SELECT * FROM playback_sessions WHERE id = ? AND user_id=fundus_user()',
       [sessionId],
     );
     if (rows.isEmpty) return null;
     return _playbackSessionFromRow(rows.first);
   }
 
-  PlaybackSession? latestPlaybackSession({String userId = 'default'}) {
+  PlaybackSession? latestPlaybackSession({String? userId}) {
+    userId ??= profileId;
     final rows = _database.select(
       '''
       SELECT * FROM playback_sessions
@@ -3687,6 +3843,11 @@ final class FundusDatabase {
     );
     return rows.isEmpty ? null : rows.first['source_path'] as String;
   }
+
+  bool hasSourceWorks(String id) => _database.select(
+    'SELECT 1 FROM works WHERE source_id=? LIMIT 1',
+    [id],
+  ).isNotEmpty;
 
   List<String> missingRemoteCovers(String sourceId) => [
     for (final row in _database.select(
@@ -4015,7 +4176,7 @@ final class FundusDatabase {
       '''
       SELECT id, markdown, updated_at
       FROM notes
-      WHERE work_id = ? AND user_id = 'default'
+      WHERE work_id = ? AND user_id = fundus_user()
       ORDER BY updated_at DESC, rowid DESC
       ''',
       [workId],
@@ -4025,7 +4186,7 @@ final class FundusDatabase {
       SELECT id, file_id, position_kind, numeric_value, position_key,
              position_label, label, note, color, quote, created_at
       FROM bookmarks
-      WHERE work_id = ? AND user_id = 'default'
+      WHERE work_id = ? AND user_id = fundus_user()
       ORDER BY numeric_value, created_at
       ''',
       [workId],
@@ -4033,7 +4194,7 @@ final class FundusDatabase {
     final ratingRows = tableExists('ratings')
         ? _database.select(
             'SELECT id, file_id, user_id, value, updated_at FROM ratings '
-            'WHERE work_id = ? ORDER BY updated_at DESC',
+            "WHERE work_id = ? AND user_id = fundus_user() ORDER BY updated_at DESC",
             [workId],
           )
         : const <Row>[];
@@ -4123,13 +4284,24 @@ final class FundusDatabase {
             );
           })
           .toList(growable: false),
+      deletedRatings: {
+        if (tableExists('rating_deletions'))
+          for (final row in _database.select(
+            "SELECT file_key,updated_at FROM rating_deletions WHERE work_id=? AND user_id=fundus_user()",
+            [workId],
+          ))
+            row['file_key'] as String: DateTime.fromMillisecondsSinceEpoch(
+              row['updated_at'] as int,
+              isUtc: true,
+            ),
+      },
       ratings: ratingRows
           .map(
             (row) => LibraryRating(
               id: row['id'] as String,
               workId: workId,
               fileId: row['file_id'] as String?,
-              userId: row['user_id'] as String? ?? 'default',
+              userId: row['user_id'] as String? ?? profileId,
               value: row['value'] as int,
               updatedAt: DateTime.fromMillisecondsSinceEpoch(
                 row['updated_at'] as int,
@@ -4144,49 +4316,91 @@ final class FundusDatabase {
     required String workId,
     String? fileId,
     required int value,
-    String userId = 'default',
+    String? userId,
     DateTime? updatedAt,
   }) {
+    final owner = userId ?? profileId;
     if (value != -1 && value != 1) {
       throw ArgumentError.value(value, 'value', 'Erwartet -1 oder 1.');
     }
-    final now = (updatedAt ?? DateTime.now()).millisecondsSinceEpoch;
-    final id = FundusId.generate();
-    _database.execute(
-      '''
+    return transaction(() {
+      final previous = _voteTime(workId, fileId, owner);
+      final now = updatedAt?.millisecondsSinceEpoch ?? _nextVoteTime(previous);
+      if (now < previous) return null;
+      _database.execute(
+        'DELETE FROM rating_deletions WHERE work_id=? AND file_key=? AND user_id=?',
+        [workId, fileId ?? '', owner],
+      );
+      final id = FundusId.generate();
+      _database.execute(
+        '''
       INSERT INTO ratings (id, work_id, file_id, user_id, value, updated_at)
       VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT(work_id, file_id, user_id) DO UPDATE SET
+      ON CONFLICT DO UPDATE SET
         value = excluded.value, updated_at = excluded.updated_at
       ''',
-      [id, workId, fileId, userId, value, now],
-    );
-    final rows = _database.select(
-      'SELECT id, file_id, user_id, value, updated_at FROM ratings '
-      'WHERE work_id = ? AND file_id IS ? AND user_id = ?',
-      [workId, fileId, userId],
-    );
-    if (rows.isEmpty) return null;
-    final row = rows.first;
-    return LibraryRating(
-      id: row['id'] as String,
-      workId: workId,
-      fileId: row['file_id'] as String?,
-      userId: row['user_id'] as String? ?? userId,
-      value: row['value'] as int,
-      updatedAt: DateTime.fromMillisecondsSinceEpoch(row['updated_at'] as int),
-    );
+        [id, workId, fileId, owner, value, now],
+      );
+      final rows = _database.select(
+        'SELECT id, file_id, user_id, value, updated_at FROM ratings '
+        'WHERE work_id = ? AND file_id IS ? AND user_id = ?',
+        [workId, fileId, owner],
+      );
+      if (rows.isEmpty) return null;
+      final row = rows.first;
+      return LibraryRating(
+        id: row['id'] as String,
+        workId: workId,
+        fileId: row['file_id'] as String?,
+        userId: row['user_id'] as String? ?? owner,
+        value: row['value'] as int,
+        updatedAt: DateTime.fromMillisecondsSinceEpoch(
+          row['updated_at'] as int,
+        ),
+      );
+    });
+  }
+
+  int _voteTime(String workId, String? fileId, String userId) =>
+      _database
+              .select(
+                '''
+    SELECT MAX(updated_at) AS latest FROM (
+      SELECT updated_at FROM ratings WHERE work_id=? AND file_id IS ? AND user_id=?
+      UNION ALL SELECT updated_at FROM rating_deletions WHERE work_id=? AND file_key=? AND user_id=?
+    )
+  ''',
+                [workId, fileId, userId, workId, fileId ?? '', userId],
+              )
+              .single['latest']
+          as int? ??
+      0;
+
+  int _nextVoteTime(int previous) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    return now > previous ? now : previous + 1;
   }
 
   void deleteRating({
     required String workId,
     String? fileId,
-    String userId = 'default',
+    String? userId,
+    DateTime? updatedAt,
   }) {
-    _database.execute(
-      'DELETE FROM ratings WHERE work_id = ? AND file_id IS ? AND user_id = ?',
-      [workId, fileId, userId],
-    );
+    final owner = userId ?? profileId;
+    transaction(() {
+      final previous = _voteTime(workId, fileId, owner);
+      final now = updatedAt?.millisecondsSinceEpoch ?? _nextVoteTime(previous);
+      if (now < previous) return;
+      _database.execute(
+        'DELETE FROM ratings WHERE work_id = ? AND file_id IS ? AND user_id = ?',
+        [workId, fileId, owner],
+      );
+      _database.execute(
+        'INSERT OR REPLACE INTO rating_deletions(work_id,file_key,user_id,updated_at) VALUES(?,?,?,?)',
+        [workId, fileId ?? '', owner, now],
+      );
+    });
   }
 
   void replaceWorkTags(String workId, Iterable<String> names) {
@@ -4220,14 +4434,22 @@ final class FundusDatabase {
     });
   }
 
-  void saveWorkNote(String workId, String markdown, {DateTime? updatedAt}) {
+  void saveWorkNote(
+    String workId,
+    String markdown, {
+    DateTime? updatedAt,
+    String? id,
+  }) {
+    if (id != null && !FundusId.isSafe(id)) {
+      throw const FormatException('Ungültige Notizkennung.');
+    }
     final now = (updatedAt ?? DateTime.now()).millisecondsSinceEpoch;
     _database.execute(
       '''
-      INSERT INTO notes (id, work_id, user_id, markdown, revision, updated_at)
-      VALUES (?, ?, 'default', ?, 1, ?)
+      INSERT OR IGNORE INTO notes (id, work_id, user_id, markdown, revision, updated_at)
+      VALUES (?, ?, fundus_user(), ?, 1, ?)
       ''',
-      [FundusId.generate(), workId, markdown, now],
+      [id ?? FundusId.generate(), workId, markdown, now],
     );
   }
 
@@ -4286,7 +4508,7 @@ final class FundusDatabase {
       INSERT INTO bookmarks (
         id, work_id, file_id, user_id, position_kind, numeric_value,
         position_key, position_label, label, note, created_at
-      ) VALUES (?, ?, ?, 'default', ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, fundus_user(), ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         file_id = excluded.file_id,
         position_kind = excluded.position_kind,
@@ -4315,7 +4537,7 @@ final class FundusDatabase {
   void deleteBookmark(String workId, String bookmarkId) => _database.execute(
     'DELETE FROM bookmarks WHERE id = ? AND work_id = ? AND user_id = ? '
     'AND quote IS NULL',
-    [bookmarkId, workId, 'default'],
+    [bookmarkId, workId, profileId],
   );
 
   LibraryHighlight addTextHighlight({
@@ -4343,7 +4565,7 @@ final class FundusDatabase {
       INSERT INTO bookmarks (
         id, work_id, file_id, user_id, position_kind, numeric_value,
         position_key, position_label, note, color, quote, created_at
-      ) VALUES (?, ?, ?, 'default', ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, fundus_user(), ?, ?, ?, ?, ?, ?, ?, ?)
       ''',
       [
         highlight.id,
@@ -4365,7 +4587,7 @@ final class FundusDatabase {
   void deleteHighlight(String workId, String highlightId) => _database.execute(
     'DELETE FROM bookmarks WHERE id = ? AND work_id = ? AND user_id = ? '
     'AND quote IS NOT NULL',
-    [highlightId, workId, 'default'],
+    [highlightId, workId, profileId],
   );
 
   /// Size and modification time of every file this vault has indexed.
@@ -4676,27 +4898,19 @@ final class FundusDatabase {
 
   void _mergeWorkIntoPreferred(String obsoleteId, String preferredId) {
     if (obsoleteId == preferredId) return;
-    final preferredProgress = _database.select(
-      'SELECT updated_at FROM progress WHERE work_id = ? AND user_id = ?',
-      [preferredId, 'default'],
+    // Keep the most recent position for each person when two IDs collapse.
+    _database.execute(
+      '''
+      DELETE FROM progress AS old WHERE work_id=? AND EXISTS (
+        SELECT 1 FROM progress AS incoming WHERE incoming.work_id=?
+        AND incoming.user_id=old.user_id AND incoming.updated_at>old.updated_at)
+      ''',
+      [preferredId, obsoleteId],
     );
-    final obsoleteProgress = _database.select(
-      'SELECT updated_at FROM progress WHERE work_id = ? AND user_id = ?',
-      [obsoleteId, 'default'],
+    _database.execute(
+      'UPDATE OR IGNORE progress SET work_id=? WHERE work_id=?',
+      [preferredId, obsoleteId],
     );
-    if (obsoleteProgress.isNotEmpty &&
-        (preferredProgress.isEmpty ||
-            (obsoleteProgress.first['updated_at'] as int) >
-                (preferredProgress.first['updated_at'] as int))) {
-      _database.execute(
-        'DELETE FROM progress WHERE work_id = ? AND user_id = ?',
-        [preferredId, 'default'],
-      );
-      _database.execute('UPDATE progress SET work_id = ? WHERE work_id = ?', [
-        preferredId,
-        obsoleteId,
-      ]);
-    }
 
     _copyWorkLinks('work_tags', ['work_id', 'tag_id'], obsoleteId, preferredId);
     _copyWorkLinks(
@@ -5739,69 +5953,6 @@ final class FundusDatabase {
 
   void close() => _database.close();
 
-  void _initialize({bool readOnly = false}) {
-    _database.execute('PRAGMA foreign_keys = ON');
-    _database.execute('PRAGMA busy_timeout = 5000');
-    final current = _database.userVersion;
-    if (current > schemaVersion) {
-      throw StateError(
-        'Datenbankschema $current ist neuer als unterstütztes Schema $schemaVersion.',
-      );
-    }
-    if (current == 0) {
-      if (readOnly) {
-        throw StateError(
-          'Eine neue Bibliothek kann nicht schreibgeschützt geöffnet werden.',
-        );
-      }
-      _migrateToVersion1();
-    }
-    if (_database.userVersion == 1 && !readOnly) _migrateToVersion2();
-    if (_database.userVersion == 2 && !readOnly) _migrateToVersion3();
-    if (_database.userVersion == 3 && !readOnly) _migrateToVersion4();
-    if (_database.userVersion == 4 && !readOnly) _migrateToVersion5();
-    if (_database.userVersion == 5 && !readOnly) _migrateToVersion6();
-    if (_database.userVersion == 6 && !readOnly) _migrateToVersion7();
-    if (_database.userVersion == 7 && !readOnly) _migrateToVersion8();
-    if (_database.userVersion == 8 && !readOnly) _migrateToVersion9();
-    if (_database.userVersion == 9 && !readOnly) _migrateToVersion10();
-    if (_database.userVersion == 10 && !readOnly) _migrateToVersion11();
-    if (_database.userVersion == 11 && !readOnly) _migrateToVersion12();
-    if (_database.userVersion == 12 && !readOnly) _migrateToVersion13();
-    if (_database.userVersion == 13 && !readOnly) _migrateToVersion14();
-    if (_database.userVersion == 14 && !readOnly) _migrateToVersion15();
-    if (_database.userVersion == 15 && !readOnly) _migrateToVersion16();
-    if (_database.userVersion == 16 && !readOnly) _migrateToVersion17();
-    if (_database.userVersion == 17 && !readOnly) _migrateToVersion18();
-    if (_database.userVersion == 18 && !readOnly) _migrateToVersion19();
-    if (_database.userVersion == 19 && !readOnly) _migrateToVersion20();
-    if (_database.userVersion == 20 && !readOnly) _migrateToVersion21();
-    if (_database.userVersion == 21 && !readOnly) _migrateToVersion22();
-    if (_database.userVersion == 22 && !readOnly) _migrateToVersion23();
-    if (_database.userVersion == 23 && !readOnly) _migrateToVersion24();
-    if (_database.userVersion == 24 && !readOnly) _migrateToVersion25();
-    if (_database.userVersion == 25 && !readOnly) _migrateToVersion26();
-    if (_database.userVersion == 26 && !readOnly) _migrateToVersion27();
-    if (_database.userVersion == 27 && !readOnly) _migrateToVersion28();
-  }
-
-  /// Podcast subscriptions: which shows fetch their new episodes.
-  void _migrateToVersion28() {
-    transaction(() {
-      _database.execute(
-        'CREATE TABLE IF NOT EXISTS podcast_subscriptions ('
-        'work_id TEXT PRIMARY KEY REFERENCES works(id) ON DELETE CASCADE, '
-        'feed_url TEXT NOT NULL, '
-        'subscribed_at INTEGER NOT NULL, '
-        'keep_latest INTEGER NOT NULL DEFAULT 0, '
-        'last_checked_at INTEGER, '
-        'last_error TEXT, '
-        'seen_json TEXT NOT NULL DEFAULT \'[]\')',
-      );
-      _database.userVersion = 28;
-    });
-  }
-
   /// Every podcast subscription of this vault.
   List<PodcastSubscription> podcastSubscriptions() {
     if (!tableExists('podcast_subscriptions')) return const [];
@@ -5880,1218 +6031,10 @@ final class FundusDatabase {
     );
   }
 
-  /// Bounds the progress history and remembers pruned operation ids.
-  void _migrateToVersion27() {
-    transaction(() {
-      _database.execute(
-        'CREATE TABLE IF NOT EXISTS progress_operations ('
-        'operation_id TEXT PRIMARY KEY, seen_at INTEGER NOT NULL) '
-        'WITHOUT ROWID',
-      );
-      _database.execute(
-        'CREATE INDEX IF NOT EXISTS progress_operations_seen_lookup '
-        'ON progress_operations (seen_at)',
-      );
-      if (tableExists('progress_revisions') &&
-          columnExists('progress_revisions', 'operation_id')) {
-        final now = DateTime.now().millisecondsSinceEpoch;
-        // Rows older than the memory window are not worth remembering: no
-        // retry of them is still on its way.
-        _pruneProgressRevisions(
-          now: now,
-          rememberSince: now - progressOperationMemory.inMilliseconds,
-        );
-      }
-      _database.userVersion = 27;
-    });
-  }
-
-  void _migrateToVersion26() {
-    transaction(() {
-      _database.execute(
-        'ALTER TABLE metadata_history_state ADD COLUMN policy_json TEXT',
-      );
-      _database.execute(
-        'CREATE TABLE metadata_image_refs ('
-        'work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE, '
-        'role TEXT NOT NULL CHECK(role IN (\'cover\', \'backdrop\', \'generated\')), '
-        'selected_path TEXT, managed_path TEXT, state_json TEXT, '
-        'PRIMARY KEY(work_id, role))',
-      );
-      _database.execute(
-        'CREATE INDEX metadata_image_refs_managed_path_lookup '
-        'ON metadata_image_refs(managed_path)',
-      );
-      _database.userVersion = 26;
-    });
-  }
-
-  void _migrateToVersion25() {
-    transaction(() {
-      _database.execute(
-        'CREATE TABLE metadata_history_batches ('
-        'sequence INTEGER PRIMARY KEY AUTOINCREMENT, batch_id TEXT NOT NULL UNIQUE, '
-        'batch_json TEXT NOT NULL, byte_count INTEGER NOT NULL CHECK(byte_count >= 0))',
-      );
-      _database.execute(
-        'CREATE TABLE metadata_history_state ('
-        'id INTEGER PRIMARY KEY CHECK(id = 1), initialized INTEGER NOT NULL DEFAULT 0, '
-        'revision INTEGER NOT NULL DEFAULT 0, exported_revision INTEGER NOT NULL DEFAULT 0)',
-      );
-      _database.execute('INSERT INTO metadata_history_state (id) VALUES (1)');
-      _database.userVersion = 25;
-    });
-  }
-
-  void _migrateToVersion24() {
-    transaction(() {
-      if (tableExists('files') &&
-          !columnExists('files', 'publication_manifest_json')) {
-        _database.execute(
-          'ALTER TABLE files ADD COLUMN publication_manifest_json TEXT',
-        );
-      }
-      _database.userVersion = 24;
-    });
-  }
-
-  void _migrateToVersion23() {
-    transaction(() {
-      const indexes = {
-        'work_files': 'file_id',
-        'work_people': 'person_id',
-        'work_tags': 'tag_id',
-        'bookmarks': 'work_id',
-        'notes': 'work_id',
-        'play_events': 'work_id',
-        'playlist_items': 'work_id',
-      };
-      for (final entry in indexes.entries) {
-        if (tableExists(entry.key) && columnExists(entry.key, entry.value)) {
-          _database.execute(
-            'CREATE INDEX IF NOT EXISTS ${entry.key}_${entry.value}_lookup '
-            'ON ${entry.key} (${entry.value})',
-          );
-        }
-      }
-      _database.execute(
-        'CREATE TABLE IF NOT EXISTS catalogue_revision '
-        '(id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL)',
-      );
-      _database.execute(
-        'INSERT OR IGNORE INTO catalogue_revision VALUES (1, 0)',
-      );
-      for (final table in [
-        'works',
-        'files',
-        'work_files',
-        'work_tags',
-        'file_details',
-        'work_properties',
-        'property_definitions',
-        'tags',
-        'people',
-        'work_people',
-      ]) {
-        if (!tableExists(table)) continue;
-        for (final event in ['INSERT', 'UPDATE', 'DELETE']) {
-          _database.execute(
-            'CREATE TRIGGER IF NOT EXISTS catalogue_${table}_$event '
-            'AFTER $event ON $table BEGIN UPDATE catalogue_revision SET revision = revision + 1 WHERE id = 1; END',
-          );
-        }
-      }
-      _database.userVersion = 23;
-    });
-  }
-
   int get catalogueRevision => tableExists('catalogue_revision')
       ? _database
                 .select('SELECT revision FROM catalogue_revision WHERE id = 1')
                 .first['revision']
             as int
       : 0;
-
-  void _migrateToVersion1() {
-    _database.execute('BEGIN IMMEDIATE');
-    try {
-      for (final statement in _version1Statements) {
-        _database.execute(statement);
-      }
-      _database.userVersion = 1;
-      _database.execute('COMMIT');
-    } catch (_) {
-      _database.execute('ROLLBACK');
-      rethrow;
-    }
-  }
-
-  void _migrateToVersion2() {
-    _database.execute('BEGIN IMMEDIATE');
-    try {
-      _database.execute(
-        'ALTER TABLE progress_revisions ADD COLUMN operation_id TEXT',
-      );
-      _database.execute(
-        'CREATE UNIQUE INDEX progress_revisions_operation_idx ON progress_revisions(operation_id)',
-      );
-      _database.userVersion = 2;
-      _database.execute('COMMIT');
-    } catch (_) {
-      _database.execute('ROLLBACK');
-      rethrow;
-    }
-  }
-
-  void _migrateToVersion3() {
-    _database.execute('BEGIN IMMEDIATE');
-    try {
-      _database.execute(
-        'ALTER TABLE works ADD COLUMN generated_cover_path TEXT',
-      );
-      _database.userVersion = 3;
-      _database.execute('COMMIT');
-    } catch (_) {
-      _database.execute('ROLLBACK');
-      rethrow;
-    }
-  }
-
-  void _migrateToVersion4() {
-    _database.execute('BEGIN IMMEDIATE');
-    try {
-      if (tableExists('playback_sessions') &&
-          !columnExists('playback_sessions', 'revision')) {
-        _database.execute(
-          'ALTER TABLE playback_sessions ADD COLUMN revision INTEGER NOT NULL DEFAULT 1',
-        );
-      }
-      _database.userVersion = 4;
-      _database.execute('COMMIT');
-    } catch (_) {
-      _database.execute('ROLLBACK');
-      rethrow;
-    }
-  }
-
-  void _migrateToVersion5() {
-    _database.execute('BEGIN IMMEDIATE');
-    try {
-      if (tableExists('files')) {
-        const columns = {
-          'container': 'TEXT',
-          'audio_codec': 'TEXT',
-          'codec_profile': 'TEXT',
-          'audio_channels': 'INTEGER',
-          'sample_rate_hz': 'INTEGER',
-        };
-        for (final entry in columns.entries) {
-          if (!columnExists('files', entry.key)) {
-            _database.execute(
-              'ALTER TABLE files ADD COLUMN ${entry.key} ${entry.value}',
-            );
-          }
-        }
-      }
-      _database.userVersion = 5;
-      _database.execute('COMMIT');
-    } catch (_) {
-      _database.execute('ROLLBACK');
-      rethrow;
-    }
-  }
-
-  void _migrateToVersion6() {
-    _database.execute('BEGIN IMMEDIATE');
-    try {
-      if (tableExists('progress')) {
-        const columns = {
-          'position_schema_version': 'INTEGER NOT NULL DEFAULT 1',
-          'chapter_id': 'TEXT',
-          'element_id': 'TEXT',
-          'scroll_offset': 'REAL',
-        };
-        for (final entry in columns.entries) {
-          if (!columnExists('progress', entry.key)) {
-            _database.execute(
-              'ALTER TABLE progress ADD COLUMN ${entry.key} ${entry.value}',
-            );
-          }
-        }
-      }
-      _database.userVersion = 6;
-      _database.execute('COMMIT');
-    } catch (_) {
-      _database.execute('ROLLBACK');
-      rethrow;
-    }
-  }
-
-  void _migrateToVersion7() {
-    _database.execute('BEGIN IMMEDIATE');
-    try {
-      if (tableExists('files') &&
-          !columnExists('files', 'video_episode_json')) {
-        _database.execute(
-          'ALTER TABLE files ADD COLUMN video_episode_json TEXT',
-        );
-      }
-      _database.userVersion = 7;
-      _database.execute('COMMIT');
-    } catch (_) {
-      _database.execute('ROLLBACK');
-      rethrow;
-    }
-  }
-
-  /// Origin becomes a property of the row.
-  ///
-  /// Three things change at once because they only make sense together: a
-  /// `sources` table (the locally opened vault is a source too, not a special
-  /// case), an `availability` column on files and works, and the end of the
-  /// path as an identity — `files.path` and `works.source_path` lose their
-  /// UNIQUE constraint in favour of one that is unique per source. Dropping an
-  /// inline UNIQUE means rebuilding the table, which is why this migration is
-  /// longer than the ones before it.
-  void _migrateToVersion8() {
-    // Foreign keys are switched off around a table rebuild, as the SQLite
-    // manual prescribes; a pragma inside a transaction would be ignored.
-    _database.execute('PRAGMA foreign_keys = OFF');
-    // The rename step reparses the whole schema; without this the freshly
-    // dropped table would make sibling foreign keys look dangling.
-    _database.execute('PRAGMA legacy_alter_table = ON');
-    _database.execute('BEGIN IMMEDIATE');
-    try {
-      for (final statement in _version8Statements) {
-        _database.execute(statement);
-      }
-      if (tableExists('files') && !columnExists('files', 'source_id')) {
-        _rebuildFilesForSources();
-      }
-      if (tableExists('works') && !columnExists('works', 'source_id')) {
-        _rebuildWorksForSources();
-      }
-      _database.userVersion = 8;
-      _database.execute('COMMIT');
-    } catch (_) {
-      _database.execute('ROLLBACK');
-      rethrow;
-    } finally {
-      _database.execute('PRAGMA legacy_alter_table = OFF');
-      _database.execute('PRAGMA foreign_keys = ON');
-    }
-    final violations = _database.select('PRAGMA foreign_key_check');
-    if (violations.isNotEmpty) {
-      throw StateError(
-        'Migration auf Schema 8 hat ${violations.length} verwaiste '
-        'Verweise hinterlassen.',
-      );
-    }
-  }
-
-  /// A position that lost a comparison is kept instead of dropped.
-  ///
-  /// Two devices with different positions used to end with one of them
-  /// winning silently and the other being gone. What was lost is exactly what
-  /// somebody would want to be asked about, so the other side is now written
-  /// down as an open question and asked at the moment it matters — when the
-  /// work is opened.
-  void _migrateToVersion9() {
-    _database.execute('BEGIN IMMEDIATE');
-    try {
-      for (final statement in _version9Statements) {
-        _database.execute(statement);
-      }
-      _database.userVersion = 9;
-      _database.execute('COMMIT');
-    } catch (_) {
-      _database.execute('ROLLBACK');
-      rethrow;
-    }
-  }
-
-  /// A wide picture beside the upright one.
-  ///
-  /// A poster is 2:3 and a stage is 21:9, so the big places in the app had to
-  /// blow the cover up and blur it. The services that know a film also know
-  /// its backdrop, and one column is all it takes to keep it.
-  void _migrateToVersion10() {
-    _database.execute('BEGIN IMMEDIATE');
-    try {
-      // A fixture from an old version need not carry every table.
-      if (tableExists('works') && !columnExists('works', 'backdrop_path')) {
-        _database.execute('ALTER TABLE works ADD COLUMN backdrop_path TEXT');
-      }
-      _database.userVersion = 10;
-      _database.execute('COMMIT');
-    } catch (_) {
-      _database.execute('ROLLBACK');
-      rethrow;
-    }
-  }
-
-  /// One file of a work, marked as done by hand.
-  ///
-  /// The position table holds one place per work, which is the right shape
-  /// for „wo war ich" and the wrong one for „Folge 3 habe ich gesehen". A
-  /// series is watched out of order, an episode is skipped, a podcast is
-  /// caught up on — none of that is a position, all of it is a fact about one
-  /// file.
-  void _migrateToVersion11() {
-    _database.execute('BEGIN IMMEDIATE');
-    try {
-      for (final statement in _version11Statements) {
-        _database.execute(statement);
-      }
-      _database.userVersion = 11;
-      _database.execute('COMMIT');
-    } catch (_) {
-      _database.execute('ROLLBACK');
-      rethrow;
-    }
-  }
-
-  /// What one file of a work is about.
-  ///
-  /// A podcast episode has a text, a date and a proper title, and none of it
-  /// is in the file: it lives in the show's feed. Kept per file rather than
-  /// per work, because that is what it describes.
-  void _migrateToVersion12() {
-    _database.execute('BEGIN IMMEDIATE');
-    try {
-      for (final statement in _version12Statements) {
-        _database.execute(statement);
-      }
-      _database.userVersion = 12;
-      _database.execute('COMMIT');
-    } catch (_) {
-      _database.execute('ROLLBACK');
-      rethrow;
-    }
-  }
-
-  /// The works somebody keeps coming back to.
-  ///
-  /// A table rather than a flag in the metadata: a favourite is a statement
-  /// by a person about a work, and metadata is what the work says about
-  /// itself. It also leaves room for the second person on the same vault.
-  void _migrateToVersion13() {
-    _database.execute('BEGIN IMMEDIATE');
-    try {
-      for (final statement in _version13Statements) {
-        _database.execute(statement);
-      }
-      _database.userVersion = 13;
-      _database.execute('COMMIT');
-    } catch (_) {
-      _database.execute('ROLLBACK');
-      rethrow;
-    }
-  }
-
-  /// A line in a list may name one file.
-  ///
-  /// An album is one work with a dozen tracks; a playlist of albums is not
-  /// what anybody means by a playlist. The column stays empty for a whole
-  /// work, which is what a reading list is made of.
-  void _migrateToVersion14() {
-    _database.execute('BEGIN IMMEDIATE');
-    try {
-      if (tableExists('playlist_items') &&
-          !columnExists('playlist_items', 'file_id')) {
-        _database.execute('ALTER TABLE playlist_items ADD COLUMN file_id TEXT');
-      }
-      _database.userVersion = 14;
-      _database.execute('COMMIT');
-    } catch (_) {
-      _database.execute('ROLLBACK');
-      rethrow;
-    }
-  }
-
-  /// Ein Stand je Datei, nicht nur je Werk.
-  ///
-  /// Ein Hörbuch wird von vorn nach hinten gehört — ein Stand genügt. Eine
-  /// Podcast-Folge ist dagegen für sich: man hört eine Stunde davon, hört
-  /// zwischendurch eine andere und kommt zurück. Ein einziger Stand pro Werk
-  /// vergisst dabei jedes Mal, wo man in der anderen Folge war.
-  void _migrateToVersion15() {
-    _database.execute('BEGIN IMMEDIATE');
-    try {
-      for (final statement in _version15Statements) {
-        _database.execute(statement);
-      }
-      _database.userVersion = 15;
-      _database.execute('COMMIT');
-    } catch (_) {
-      _database.execute('ROLLBACK');
-      rethrow;
-    }
-  }
-
-  void _migrateToVersion16() {
-    _database.execute('BEGIN IMMEDIATE');
-    try {
-      // Ältere Bibliotheken haben die Tabellen teils gar nicht: dann werden
-      // sie angelegt, statt eine Spalte an etwas zu hängen, das es nicht gibt.
-      if (!tableExists('people')) {
-        _database.execute(_peopleTable);
-      } else if (!columnExists('people', 'image_path')) {
-        _database.execute('ALTER TABLE people ADD COLUMN image_path TEXT');
-      }
-      if (!tableExists('work_people')) {
-        _database.execute(_workPeopleTable);
-      }
-      _database.userVersion = 16;
-      _database.execute('COMMIT');
-    } catch (_) {
-      _database.execute('ROLLBACK');
-      rethrow;
-    }
-  }
-
-  /// Schema 17: Eigenschaften und Schlagwörter können geschützt sein.
-  ///
-  /// Ein Schlagwort kann selbst verraten, was es kennzeichnet. Bisher war der
-  /// Schutz eine Eigenschaft des Werks; er muss auch eine des Wortes sein
-  /// können, sonst steht es bei geschlossenem Schloss in Filtern und
-  /// Vorschlägen.
-  void _migrateToVersion17() {
-    _database.execute('BEGIN IMMEDIATE');
-    try {
-      // Wie bei Schema 16: ältere Bibliotheken haben die Tabellen teils gar
-      // nicht. Dann werden sie angelegt, statt eine Spalte an etwas zu hängen,
-      // das es nicht gibt.
-      if (!tableExists('tags')) {
-        _database.execute(
-          'CREATE TABLE tags (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, '
-          'color TEXT, protected INTEGER NOT NULL DEFAULT 0)',
-        );
-      } else if (!columnExists('tags', 'protected')) {
-        _database.execute(
-          'ALTER TABLE tags ADD COLUMN protected INTEGER NOT NULL DEFAULT 0',
-        );
-      }
-      if (!tableExists('property_definitions')) {
-        _database.execute(
-          'CREATE TABLE property_definitions ('
-          'id TEXT PRIMARY KEY, media_kind TEXT NOT NULL, name TEXT NOT NULL, '
-          'value_type TEXT NOT NULL, options_json TEXT, '
-          'protected INTEGER NOT NULL DEFAULT 0, '
-          'position INTEGER NOT NULL DEFAULT 0, UNIQUE (media_kind, name))',
-        );
-      } else {
-        if (!columnExists('property_definitions', 'protected')) {
-          _database.execute(
-            'ALTER TABLE property_definitions '
-            'ADD COLUMN protected INTEGER NOT NULL DEFAULT 0',
-          );
-        }
-        if (!columnExists('property_definitions', 'position')) {
-          _database.execute(
-            'ALTER TABLE property_definitions '
-            'ADD COLUMN position INTEGER NOT NULL DEFAULT 0',
-          );
-        }
-      }
-      _database.userVersion = 17;
-      _database.execute('COMMIT');
-    } catch (_) {
-      _database.execute('ROLLBACK');
-      rethrow;
-    }
-  }
-
-  /// Schema 18: Rollen sind Daten, keine Fallunterscheidung.
-  ///
-  /// Wer an einem Werk beteiligt ist, kam bisher mit der Rollenbezeichnung des
-  /// Anbieters — `Actor`, `Darsteller`, `Directing · Director` — und wurde in
-  /// der Oberfläche über eine Kette von Vergleichen auf eine deutsche
-  /// Überschrift gebracht. Das ließ sich weder ergänzen noch umbenennen, und
-  /// eine Rolle, die kein Anbieter kennt, gab es nicht.
-  void _migrateToVersion18() {
-    _database.execute('BEGIN IMMEDIATE');
-    try {
-      if (!tableExists('person_roles')) {
-        _database.execute(_personRolesTable);
-        for (var index = 0; index < _builtInRoles.length; index++) {
-          final role = _builtInRoles[index];
-          _database.execute(
-            'INSERT INTO person_roles (id, name, aliases_json, position) '
-            'VALUES (?, ?, ?, ?)',
-            [FundusId.generate(), role.name, jsonEncode(role.aliases), index],
-          );
-        }
-      }
-      _database.userVersion = 18;
-      _database.execute('COMMIT');
-    } catch (_) {
-      _database.execute('ROLLBACK');
-      rethrow;
-    }
-  }
-
-  /// Schema 19: woher eine Beteiligung kommt.
-  ///
-  /// Urheber und Sprecher standen bisher nur in `metadata_json` und wurden nie
-  /// zu Personen. Die Werkseite half sich damit, dass sie ersatzweise die
-  /// Namen aus den Dateien zeigte, wenn keine Besetzung da war — eine Person
-  /// war das aber nicht: kein Bild, keine Rolle, keine eigene Seite, keine
-  /// externen Kennungen.
-  ///
-  /// Beides in eine Tabelle zu legen braucht die Unterscheidung, woher eine
-  /// Zeile kommt. Eine Besetzung vom Abgleich ist genauer und darf die aus den
-  /// Dateien abgeleitete ersetzen; umgekehrt nicht.
-  void _migrateToVersion19() {
-    _database.execute('BEGIN IMMEDIATE');
-    try {
-      if (!tableExists('work_people')) {
-        _database.execute(_workPeopleTable);
-      } else if (!columnExists('work_people', 'source')) {
-        // Was schon dasteht, kam vom Abgleich — das war der einzige Weg.
-        _database.execute(
-          "ALTER TABLE work_people ADD COLUMN source TEXT NOT NULL "
-          "DEFAULT 'provider'",
-        );
-      }
-      _database.userVersion = 19;
-      _database.execute('COMMIT');
-    } catch (_) {
-      _database.execute('ROLLBACK');
-      rethrow;
-    }
-  }
-
-  /// Schema 20: persönliche Daumenbewertungen gehören weder in
-  /// Quellenmetadaten noch in den Fortschrittsdatensatz.
-  void _migrateToVersion20() {
-    _database.execute('BEGIN IMMEDIATE');
-    try {
-      if (!tableExists('ratings')) _database.execute(_ratingsTable);
-      _database.userVersion = 20;
-      _database.execute('COMMIT');
-    } catch (_) {
-      _database.execute('ROLLBACK');
-      rethrow;
-    }
-  }
-
-  /// Schema 21: an explicitly chosen online cover may override a folder cover.
-  void _migrateToVersion21() {
-    _database.execute('BEGIN IMMEDIATE');
-    try {
-      if (tableExists('works') &&
-          !columnExists('works', 'prefer_generated_cover')) {
-        _database.execute(
-          'ALTER TABLE works ADD COLUMN prefer_generated_cover INTEGER '
-          'NOT NULL DEFAULT 0',
-        );
-      }
-      _database.userVersion = 21;
-      _database.execute('COMMIT');
-    } catch (_) {
-      _database.execute('ROLLBACK');
-      rethrow;
-    }
-  }
-
-  /// Schema 22: editable profile notes for people.
-  void _migrateToVersion22() {
-    _database.execute('BEGIN IMMEDIATE');
-    try {
-      if (tableExists('people') && !columnExists('people', 'notes')) {
-        _database.execute(
-          "ALTER TABLE people ADD COLUMN notes TEXT NOT NULL DEFAULT ''",
-        );
-      }
-      _database.userVersion = 22;
-      _database.execute('COMMIT');
-    } catch (_) {
-      _database.execute('ROLLBACK');
-      rethrow;
-    }
-  }
-
-  /// Copies a table into its version 8 shape.
-  ///
-  /// Legacy databases in the wild — and the migration fixtures — do not
-  /// necessarily carry every column, so each target column names the value to
-  /// use when the source has nothing to give. Columns that fall back to `id`
-  /// do so because they sit under a unique index and a shared literal would
-  /// collide.
-  void _copyIntoV8Table({
-    required String table,
-    required String temporary,
-    required Map<String, String> columns,
-    required String availabilityExpression,
-  }) {
-    final targets = <String>[];
-    final expressions = <String>[];
-    for (final entry in columns.entries) {
-      targets.add(entry.key);
-      expressions.add(columnExists(table, entry.key) ? entry.key : entry.value);
-    }
-    targets.addAll(['source_id', 'availability']);
-    expressions.addAll([
-      "'$localSourceId'",
-      columnExists(table, 'status') ? availabilityExpression : "'available'",
-    ]);
-    _database.execute(
-      'INSERT INTO $temporary (${targets.join(', ')}) '
-      'SELECT ${expressions.join(', ')} FROM $table',
-    );
-    _database.execute('DROP TABLE $table');
-    _database.execute('ALTER TABLE $temporary RENAME TO $table');
-  }
-
-  void _rebuildFilesForSources() {
-    _database.execute(_filesV8Table);
-    _copyIntoV8Table(
-      table: 'files',
-      temporary: 'files_v8',
-      columns: const {
-        'id': "''",
-        'path': 'id',
-        'filename': "''",
-        'extension': "''",
-        'size': '0',
-        'mime_type': 'NULL',
-        'content_hash': 'NULL',
-        'phash': 'NULL',
-        'width': 'NULL',
-        'height': 'NULL',
-        'duration_ms': 'NULL',
-        'video_episode_json': 'NULL',
-        'container': 'NULL',
-        'audio_codec': 'NULL',
-        'codec_profile': 'NULL',
-        'audio_channels': 'NULL',
-        'sample_rate_hz': 'NULL',
-        'file_modified_at': '0',
-        'indexed_at': '0',
-        'status': "'available'",
-      },
-      availabilityExpression:
-          "CASE status WHEN 'offline' THEN 'offline_copy' "
-          "WHEN 'missing' THEN 'unreachable' ELSE 'available' END",
-    );
-    for (final statement in _filesV8Indexes) {
-      _database.execute(statement);
-    }
-  }
-
-  void _rebuildWorksForSources() {
-    _database.execute(_worksV8Table);
-    _copyIntoV8Table(
-      table: 'works',
-      temporary: 'works_v8',
-      columns: const {
-        'id': "''",
-        'kind': "''",
-        'source_path': 'id',
-        'parent_id': 'NULL',
-        'title': "''",
-        'sort_title': 'NULL',
-        'series_name': 'NULL',
-        'series_sequence': 'NULL',
-        'year': 'NULL',
-        'cover_file_id': 'NULL',
-        'generated_cover_path': 'NULL',
-        'metadata_json': "'{}'",
-        'added_at': '0',
-        'status': "'available'",
-      },
-      availabilityExpression:
-          "CASE status WHEN 'missing' THEN 'unreachable' "
-          "ELSE 'available' END",
-    );
-    for (final statement in _worksV8Indexes) {
-      _database.execute(statement);
-    }
-  }
 }
-
-const _ratingsTable = '''
-CREATE TABLE ratings (
-  id TEXT PRIMARY KEY,
-  work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
-  file_id TEXT REFERENCES files(id) ON DELETE SET NULL,
-  user_id TEXT NOT NULL DEFAULT 'default',
-  value INTEGER NOT NULL CHECK (value IN (-1, 1)),
-  updated_at INTEGER NOT NULL,
-  UNIQUE (work_id, file_id, user_id)
-)
-''';
-
-const _personRolesTable = '''
-CREATE TABLE person_roles (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL UNIQUE,
-  aliases_json TEXT NOT NULL DEFAULT '[]',
-  position INTEGER NOT NULL DEFAULT 0
-)
-''';
-
-/// Womit eine frische Bibliothek anfängt.
-///
-/// Die Aliase sind das, was die Anbieter schicken; kleingeschrieben verglichen
-/// und als Teilzeichenkette, weil TMDB `Directing · Director` sagt, wo AniList
-/// `Director` sagt. Ergänzen kann man sie in den Einstellungen — das ist der
-/// Unterschied zu einer Kette von Vergleichen im Code.
-const _builtInRoles = <({String name, List<String> aliases})>[
-  (name: 'Darsteller', aliases: ['darsteller', 'actor', 'actress', 'cast']),
-  (name: 'Regie', aliases: ['director', 'regie', 'directing']),
-  (name: 'Drehbuch', aliases: ['writer', 'writing', 'drehbuch', 'screenplay']),
-  (name: 'Produktion', aliases: ['producer', 'production', 'produktion']),
-  (name: 'Kamera & Bild', aliases: ['camera', 'cinematograph', 'kamera']),
-  (name: 'Musik', aliases: ['music', 'composer', 'musik', 'soundtrack']),
-  (
-    name: 'Autor',
-    aliases: ['author', 'autor', 'urheber', 'story', 'original creator'],
-  ),
-  (name: 'Zeichnung', aliases: ['art', 'artist', 'zeichnung', 'illustrator']),
-  (name: 'Übersetzung', aliases: ['translator', 'übersetzung', 'translation']),
-  (name: 'Sprecher', aliases: ['narrator', 'sprecher', 'voice', 'seiyuu']),
-  (name: 'Verlag', aliases: ['publisher', 'verlag', 'studio', 'label']),
-];
-
-const _version1Statements = <String>[
-  '''
-  CREATE TABLE files (
-    id TEXT PRIMARY KEY,
-    path TEXT NOT NULL UNIQUE,
-    filename TEXT NOT NULL,
-    extension TEXT NOT NULL DEFAULT '',
-    size INTEGER NOT NULL CHECK (size >= 0),
-    mime_type TEXT,
-    content_hash TEXT,
-    phash TEXT,
-    width INTEGER,
-    height INTEGER,
-    duration_ms INTEGER,
-    video_episode_json TEXT,
-    file_modified_at INTEGER NOT NULL,
-    indexed_at INTEGER NOT NULL,
-    status TEXT NOT NULL DEFAULT 'available'
-      CHECK (status IN ('available', 'missing', 'offline', 'ignored'))
-  )
-  ''',
-  'CREATE INDEX files_content_hash_idx ON files(content_hash)',
-  'CREATE INDEX files_status_idx ON files(status)',
-  '''
-  CREATE TABLE works (
-    id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    source_path TEXT NOT NULL UNIQUE,
-    parent_id TEXT REFERENCES works(id) ON DELETE SET NULL,
-    title TEXT NOT NULL,
-    sort_title TEXT,
-    series_name TEXT,
-    series_sequence REAL,
-    year INTEGER,
-    cover_file_id TEXT REFERENCES files(id) ON DELETE SET NULL,
-    prefer_generated_cover INTEGER NOT NULL DEFAULT 0,
-    metadata_json TEXT NOT NULL DEFAULT '{}',
-    added_at INTEGER NOT NULL,
-    status TEXT NOT NULL DEFAULT 'available'
-  )
-  ''',
-  'CREATE INDEX works_parent_idx ON works(parent_id)',
-  'CREATE INDEX works_kind_idx ON works(kind)',
-  '''
-  CREATE TABLE work_files (
-    work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
-    file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-    position INTEGER NOT NULL DEFAULT 0,
-    role TEXT NOT NULL DEFAULT 'content'
-      CHECK (role IN ('content', 'cover', 'subtitle', 'sidecar', 'attachment', 'variant')),
-    target_profile TEXT,
-    PRIMARY KEY (work_id, file_id, role)
-  )
-  ''',
-  'CREATE INDEX work_files_order_idx ON work_files(work_id, role, position)',
-  '''
-  CREATE TABLE people (
-    id TEXT PRIMARY KEY,
-    display_name TEXT NOT NULL,
-    sort_name TEXT,
-    aliases_json TEXT NOT NULL DEFAULT '[]',
-    external_ids_json TEXT NOT NULL DEFAULT '{}',
-    notes TEXT NOT NULL DEFAULT '',
-    image_path TEXT
-  )
-  ''',
-  '''
-  CREATE TABLE work_people (
-    work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
-    person_id TEXT NOT NULL REFERENCES people(id) ON DELETE CASCADE,
-    role TEXT NOT NULL,
-    position INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (work_id, person_id, role)
-  )
-  ''',
-  '''
-  CREATE TABLE progress (
-    work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
-    user_id TEXT NOT NULL DEFAULT 'default',
-    file_id TEXT REFERENCES files(id) ON DELETE SET NULL,
-    position_kind TEXT NOT NULL,
-    position_schema_version INTEGER NOT NULL DEFAULT 1,
-    numeric_value REAL,
-    position_key TEXT,
-    position_label TEXT,
-    chapter_id TEXT,
-    element_id TEXT,
-    scroll_offset REAL,
-    total REAL,
-    finished INTEGER NOT NULL DEFAULT 0 CHECK (finished IN (0, 1)),
-    revision INTEGER NOT NULL DEFAULT 1,
-    updated_at INTEGER NOT NULL,
-    device_id TEXT NOT NULL,
-    operation_id TEXT NOT NULL UNIQUE,
-    PRIMARY KEY (work_id, user_id)
-  )
-  ''',
-  '''
-  CREATE TABLE progress_revisions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
-    user_id TEXT NOT NULL,
-    revision INTEGER NOT NULL,
-    snapshot_json TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    UNIQUE (work_id, user_id, revision)
-  )
-  ''',
-  '''
-  CREATE TABLE play_events (
-    id TEXT PRIMARY KEY,
-    work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
-    started_at INTEGER NOT NULL,
-    ended_at INTEGER,
-    seconds_played INTEGER NOT NULL DEFAULT 0,
-    device_id TEXT NOT NULL,
-    user_id TEXT NOT NULL DEFAULT 'default'
-  )
-  ''',
-  '''
-  CREATE TABLE notes (
-    id TEXT PRIMARY KEY,
-    work_id TEXT REFERENCES works(id) ON DELETE CASCADE,
-    file_id TEXT REFERENCES files(id) ON DELETE CASCADE,
-    user_id TEXT NOT NULL DEFAULT 'default',
-    markdown TEXT NOT NULL DEFAULT '',
-    revision INTEGER NOT NULL DEFAULT 1,
-    updated_at INTEGER NOT NULL,
-    CHECK (work_id IS NOT NULL OR file_id IS NOT NULL)
-  )
-  ''',
-  '''
-  CREATE TABLE bookmarks (
-    id TEXT PRIMARY KEY,
-    work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
-    file_id TEXT REFERENCES files(id) ON DELETE SET NULL,
-    user_id TEXT NOT NULL DEFAULT 'default',
-    position_kind TEXT NOT NULL,
-    numeric_value REAL,
-    position_key TEXT,
-    position_label TEXT,
-    label TEXT,
-    note TEXT,
-    color TEXT,
-    quote TEXT,
-    created_at INTEGER NOT NULL
-  )
-  ''',
-  'CREATE TABLE tags (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, '
-      'color TEXT, protected INTEGER NOT NULL DEFAULT 0)',
-  '''
-  CREATE TABLE work_tags (
-    work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
-    tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
-    PRIMARY KEY (work_id, tag_id)
-  )
-  ''',
-  '''
-  CREATE TABLE collections (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    parent_id TEXT REFERENCES collections(id) ON DELETE SET NULL,
-    kind TEXT NOT NULL DEFAULT 'manual',
-    rules_json TEXT,
-    created_at INTEGER NOT NULL
-  )
-  ''',
-  '''
-  CREATE TABLE collection_works (
-    collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
-    work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
-    position INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (collection_id, work_id)
-  )
-  ''',
-  '''
-  CREATE TABLE playlists (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('manual', 'smart', 'series')),
-    media_type TEXT,
-    filter_json TEXT,
-    sort_json TEXT NOT NULL DEFAULT '[]',
-    revision INTEGER NOT NULL DEFAULT 1,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-  )
-  ''',
-  '''
-  CREATE TABLE playlist_items (
-    id TEXT PRIMARY KEY,
-    playlist_id TEXT NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
-    work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
-    file_id TEXT,
-    position INTEGER NOT NULL,
-    UNIQUE (playlist_id, position)
-  )
-  ''',
-  '''
-  CREATE TABLE playback_sessions (
-    id TEXT PRIMARY KEY,
-    playlist_id TEXT REFERENCES playlists(id) ON DELETE SET NULL,
-    playlist_revision INTEGER,
-    current_index INTEGER NOT NULL DEFAULT 0,
-    current_position_json TEXT NOT NULL,
-    shuffle_order_json TEXT NOT NULL DEFAULT '[]',
-    repeat_mode TEXT NOT NULL DEFAULT 'none',
-    user_id TEXT NOT NULL DEFAULT 'default',
-    device_id TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
-  )
-  ''',
-  '''
-  CREATE TABLE playback_session_items (
-    session_id TEXT NOT NULL REFERENCES playback_sessions(id) ON DELETE CASCADE,
-    work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
-    file_ids_json TEXT NOT NULL DEFAULT '[]',
-    position INTEGER NOT NULL,
-    PRIMARY KEY (session_id, position)
-  )
-  ''',
-  '''
-  CREATE TABLE property_definitions (
-    id TEXT PRIMARY KEY,
-    media_kind TEXT NOT NULL,
-    name TEXT NOT NULL,
-    value_type TEXT NOT NULL,
-    options_json TEXT,
-    protected INTEGER NOT NULL DEFAULT 0,
-    position INTEGER NOT NULL DEFAULT 0,
-    UNIQUE (media_kind, name)
-  )
-  ''',
-  '''
-  CREATE TABLE work_properties (
-    work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
-    definition_id TEXT NOT NULL REFERENCES property_definitions(id) ON DELETE CASCADE,
-    value_json TEXT NOT NULL,
-    source TEXT NOT NULL DEFAULT 'user',
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (work_id, definition_id)
-  )
-  ''',
-  '''
-  CREATE VIRTUAL TABLE search_index USING fts5(
-    entity_type UNINDEXED,
-    entity_id UNINDEXED,
-    title,
-    body,
-    tags,
-    tokenize = 'unicode61 remove_diacritics 2'
-  )
-  ''',
-];
-
-const _filesV8Table = '''
-CREATE TABLE files_v8 (
-  id TEXT PRIMARY KEY,
-  source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-  path TEXT NOT NULL,
-  filename TEXT NOT NULL,
-  extension TEXT NOT NULL DEFAULT '',
-  size INTEGER NOT NULL CHECK (size >= 0),
-  mime_type TEXT,
-  content_hash TEXT,
-  phash TEXT,
-  width INTEGER,
-  height INTEGER,
-  duration_ms INTEGER,
-  video_episode_json TEXT,
-  container TEXT,
-  audio_codec TEXT,
-  codec_profile TEXT,
-  audio_channels INTEGER,
-  sample_rate_hz INTEGER,
-  availability TEXT NOT NULL DEFAULT 'available'
-    CHECK (availability IN ('available', 'offline_copy', 'remote',
-                            'unreachable', 'in_archive')),
-  offline_path TEXT,
-  file_modified_at INTEGER NOT NULL,
-  indexed_at INTEGER NOT NULL,
-  status TEXT NOT NULL DEFAULT 'available'
-    CHECK (status IN ('available', 'missing', 'offline', 'ignored'))
-)
-''';
-
-const _filesV8Indexes = <String>[
-  'CREATE UNIQUE INDEX files_source_path_idx ON files(source_id, path)',
-  'CREATE INDEX files_content_hash_idx ON files(content_hash)',
-  'CREATE INDEX files_status_idx ON files(status)',
-  'CREATE INDEX files_availability_idx ON files(availability)',
-];
-
-const _worksV8Table = '''
-CREATE TABLE works_v8 (
-  id TEXT PRIMARY KEY,
-  source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-  kind TEXT NOT NULL,
-  source_path TEXT NOT NULL,
-  -- Named for the table this becomes after the rename: with
-  -- legacy_alter_table the reference text is kept verbatim.
-  parent_id TEXT REFERENCES works(id) ON DELETE SET NULL,
-  title TEXT NOT NULL,
-  sort_title TEXT,
-  series_name TEXT,
-  series_sequence REAL,
-  year INTEGER,
-  cover_file_id TEXT REFERENCES files(id) ON DELETE SET NULL,
-  generated_cover_path TEXT,
-  prefer_generated_cover INTEGER NOT NULL DEFAULT 0,
-  backdrop_path TEXT,
-  metadata_json TEXT NOT NULL DEFAULT '{}',
-  availability TEXT NOT NULL DEFAULT 'available'
-    CHECK (availability IN ('available', 'offline_copy', 'remote',
-                            'unreachable', 'in_archive')),
-  added_at INTEGER NOT NULL,
-  status TEXT NOT NULL DEFAULT 'available'
-)
-''';
-
-const _worksV8Indexes = <String>[
-  'CREATE UNIQUE INDEX works_source_path_idx ON works(source_id, source_path)',
-  'CREATE INDEX works_parent_idx ON works(parent_id)',
-  'CREATE INDEX works_kind_idx ON works(kind)',
-  'CREATE INDEX works_availability_idx ON works(availability)',
-];
-
-const _version8Statements = <String>[
-  '''
-  CREATE TABLE IF NOT EXISTS sources (
-    id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('vault', 'peer')),
-    display_name TEXT NOT NULL,
-    library_id TEXT NOT NULL DEFAULT '',
-    vault_path TEXT,
-    base_url TEXT,
-    cert_pin TEXT,
-    sync_cursor INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL DEFAULT 'unknown'
-      CHECK (status IN ('available', 'unreachable', 'unknown')),
-    last_seen_at INTEGER
-  )
-  ''',
-  "INSERT OR IGNORE INTO sources (id, kind, display_name, status) "
-      "VALUES ('${FundusDatabase.localSourceId}', 'vault', "
-      "'Diese Bibliothek', 'available')",
-];
-
-const _version9Statements = <String>[
-  '''
-  CREATE TABLE IF NOT EXISTS progress_choices (
-    work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
-    user_id TEXT NOT NULL DEFAULT 'default',
-    position_json TEXT NOT NULL,
-    file_id TEXT,
-    finished INTEGER NOT NULL DEFAULT 0 CHECK (finished IN (0, 1)),
-    device_id TEXT NOT NULL,
-    device_name TEXT NOT NULL DEFAULT '',
-    updated_at INTEGER NOT NULL,
-    recorded_at INTEGER NOT NULL,
-    PRIMARY KEY (work_id, user_id)
-  )
-  ''',
-];
-
-const _version11Statements = <String>[
-  '''
-  CREATE TABLE IF NOT EXISTS watched_files (
-    work_id TEXT NOT NULL,
-    file_id TEXT NOT NULL,
-    user_id TEXT NOT NULL DEFAULT 'default',
-    finished INTEGER NOT NULL DEFAULT 1 CHECK (finished IN (0, 1)),
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (work_id, file_id, user_id)
-  )
-  ''',
-  'CREATE INDEX IF NOT EXISTS watched_files_work_idx '
-      'ON watched_files(work_id, user_id)',
-];
-
-const _version12Statements = <String>[
-  '''
-  CREATE TABLE IF NOT EXISTS file_details (
-    work_id TEXT NOT NULL,
-    file_id TEXT NOT NULL,
-    title TEXT,
-    description TEXT,
-    published_at INTEGER,
-    PRIMARY KEY (work_id, file_id)
-  )
-  ''',
-];
-
-const _version15Statements = <String>[
-  '''
-  CREATE TABLE IF NOT EXISTS file_progress (
-    work_id TEXT NOT NULL,
-    file_id TEXT NOT NULL,
-    user_id TEXT NOT NULL DEFAULT 'default',
-    position REAL NOT NULL,
-    total REAL,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (work_id, file_id, user_id)
-  )
-  ''',
-];
-
-const _version13Statements = <String>[
-  '''
-  CREATE TABLE IF NOT EXISTS favourites (
-    work_id TEXT NOT NULL,
-    user_id TEXT NOT NULL DEFAULT 'default',
-    added_at INTEGER NOT NULL,
-    PRIMARY KEY (work_id, user_id)
-  )
-  ''',
-];
-
-const _peopleTable = '''
-CREATE TABLE people (
-  id TEXT PRIMARY KEY,
-  display_name TEXT NOT NULL,
-  sort_name TEXT,
-  aliases_json TEXT NOT NULL DEFAULT '[]',
-  external_ids_json TEXT NOT NULL DEFAULT '{}',
-  notes TEXT NOT NULL DEFAULT '',
-  image_path TEXT
-)
-''';
-
-const _workPeopleTable = '''
-CREATE TABLE work_people (
-  work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
-  person_id TEXT NOT NULL REFERENCES people(id) ON DELETE CASCADE,
-  role TEXT NOT NULL,
-  position INTEGER NOT NULL DEFAULT 0,
-  source TEXT NOT NULL DEFAULT 'provider',
-  PRIMARY KEY (work_id, person_id, role)
-)
-''';
