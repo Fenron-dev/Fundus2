@@ -323,12 +323,31 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
       if (textReader.isOpen && textReader.work != null) textReader.work!.id,
       if (photos.isOpen && photos.work != null) photos.work!.id,
     };
-    sync.onCheckpointsConfirmed = () => unawaited(offline.run());
-    peerLibraries.onChanges = () {
-      if (!mounted || _backgrounded) return;
-      _idleRounds = 0;
-      unawaited(catchUpWithPeers());
+    offline.onWindowReady = (workId, fileId) {
+      if (!mounted ||
+          player.work?.id != workId ||
+          player.currentSource?.fileId != fileId) {
+        return;
+      }
+      player.saveProgress(checkpoint: true);
+      _pushSoon(workId);
     };
+    sync.onCheckpointsConfirmed = () => unawaited(offline.run());
+    peerLibraries.playingSource = () {
+      final work = player.work;
+      if (!mounted ||
+          _backgrounded ||
+          !player.isPlaying ||
+          work == null ||
+          library.library?.isPrimaryProfile != true ||
+          player.isPlayingSpeech ||
+          work.summary.isHhh ||
+          library.workById(work.id)?.summary.isHhh != false) {
+        return null;
+      }
+      return work.summary.sourceId;
+    };
+    peerLibraries.onChanges = _requestCatchUp;
     sync.focusWork = () =>
         textReader.work?.id ?? reader.work?.id ?? player.work?.id;
     sync.refreshCatalogue = (peer) async {
@@ -403,6 +422,23 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
   /// Handy in der Hand den Stand vom Mac schon kennt.
   static const catchUpEvery = Duration(seconds: 45);
   Timer? _catchUp;
+  Timer? _notice;
+  // A hint arriving during a manual sync or an in-flight page warrants
+  // one fresh page after the current operation has committed its cursor.
+  void _requestCatchUp() {
+    if (!mounted || _backgrounded || _notice != null) return;
+    _notice = Timer(const Duration(milliseconds: 200), () {
+      _notice = null;
+      if (!mounted || _backgrounded) return;
+      if (sync.isBusy || sync.pulling) {
+        _requestCatchUp();
+        return;
+      }
+      _idleRounds = 0;
+      unawaited(catchUpWithPeers());
+    });
+  }
+
   int _idleRounds = 0;
   Timer? _libraryScanTimer;
   bool _metadataConflictOpen = false;
@@ -572,6 +608,8 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
   }
 
   void _stopCatchingUp() {
+    _notice?.cancel();
+    _notice = null;
     _idleRounds = 0;
     _catchUp?.cancel();
     _catchUp = null;
@@ -844,6 +882,8 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
     sync.removeListener(_bump);
     host.removeListener(_bump);
     host.removeListener(_offerPairingNotice);
+    peerLibraries.playingSource = null;
+    peerLibraries.onChanges = null;
     peerLibraries.removeListener(_bump);
     downloads.removeListener(_bump);
     offline.removeListener(_bump);
@@ -1312,6 +1352,14 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
   /// and wanting the Mac at the same place, without remembering to press
   /// anything.
   void _syncWhenClosed() {
+    if (player.isPlaying &&
+        !player.isLinear &&
+        !player.isSpeechSessionActive &&
+        player.queueName == null) {
+      offline.playback(player.work?.id, player.currentSource?.fileId);
+    } else {
+      offline.playback(null, null);
+    }
     final playing = player.work?.id;
     final reading = reader.isOpen ? reader.work?.id : null;
     final texting = textReader.isOpen ? textReader.work?.id : null;

@@ -4,6 +4,28 @@ import 'package:shelf/shelf.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test(
+    'client status is short lived and scoped to the authenticated device',
+    () {
+      final activity = ServerActivity();
+      activity.report('a', '1,1234567');
+      final report = activity.statusFor('a')!;
+      expect(report.playing, isTrue);
+      expect(report.bytes, 1234567);
+      expect(activity.statusFor('b'), isNull);
+      expect(
+        activity.statusFor(
+          'a',
+          now: report.at.add(const Duration(seconds: 55)),
+        ),
+        isNull,
+      );
+      activity.report('a', '1,-1');
+      expect(activity.statusFor('a'), report);
+      activity.report('a', 'clear');
+      expect(activity.statusFor('a'), isNull);
+    },
+  );
   test('concurrent transfers share one device bandwidth limit', () async {
     final activity = ServerActivity(deviceLimit: (id) => 1);
     final handle = activity.observe(

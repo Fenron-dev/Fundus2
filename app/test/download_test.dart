@@ -171,8 +171,8 @@ void main() {
     })
   >
   cleanupScenario() async {
-    final offline = await smart(cleanup: true);
-    await downloads.download(theWork());
+    final offline = await smart(cleanup: true, next: 2);
+    await offline.run(force: true);
     await settle();
     final vault = library.library!;
     final files = vault.contentFiles(theWork().id);
@@ -207,6 +207,100 @@ void main() {
       path: files.first.offlinePath!,
     );
   }
+
+  test(
+    'rolling window follows actual playback and protects manual and previous copies',
+    () async {
+      final folder = Directory(
+        '${theirs.root.path}/Hörbücher/Karl May/Der Schacht',
+      );
+      for (final n in [3, 4, 5, 6]) {
+        await File(
+          '${folder.path}/0$n - Kapitel.mp3',
+        ).writeAsBytes(List.filled(1024, n));
+      }
+      await theirs.index().drain<void>();
+      registry.libraries.single.invalidate();
+      await peers.refresh();
+      final work = theWork();
+      final vault = library.library!;
+      final files = vault.playbackTracks(work.id).map((t) => t.fileId).toList();
+      expect(files, hasLength(6));
+      Future<void> mode(int n) => settings.setOfflineConfiguration(
+        vault.manifest.libraryId,
+        OfflinePolicy(enabled: true, playAhead: n, removeConsumed: true),
+        [],
+      );
+      await mode(2);
+      final offline = OfflineController(
+        settings: settings,
+        library: library,
+        downloads: downloads,
+        conditions: () async => const OfflineConditions(wifi: true),
+        scheduleAutomatically: false,
+        settleTime: const Duration(milliseconds: 10),
+      );
+      addTearDown(offline.dispose);
+      final sync = SyncController(settings: settings, library: library);
+      addTearDown(sync.dispose);
+      offline.inUseWorkIds = () => {work.id};
+      Future<List<String>> next() async =>
+          (await offline.preview()).files.map((f) => f.track.fileId).toList();
+      offline.playback(work.id, files[0]);
+      offline.playback(null, null);
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+      expect(await next(), isEmpty);
+      offline.playback(work.id, files[0]);
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+      expect(await next(), files.sublist(1, 3));
+      await mode(1);
+      expect(await next(), [files[1]]);
+      await mode(2);
+      await downloads.download(work, only: {files[0]});
+      await settle();
+      await offline.run(force: true);
+      await settle();
+      expect(vault.offlineMediaBytes(work.summary.sourceId), 3072);
+      expect(await next(), isEmpty);
+      for (final file in files.take(3)) {
+        vault.setFileFinished(workId: work.id, fileId: file, finished: true);
+      }
+      offline.playback(work.id, files[3]);
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+      vault.saveProgress(
+        workId: work.id,
+        fileId: files[3],
+        position: const Duration(seconds: 10),
+        deviceId: settings.deviceKey,
+        checkpoint: true,
+      );
+      expect(await next(), files.sublist(4));
+      expect(await offline.cleanupPreview([]), isEmpty);
+      final report = await sync.syncWith(settings.peers.single);
+      expect(report!.failures, isEmpty);
+      expect((await offline.cleanupPreview([])).map((f) => f.track.fileId), [
+        files[1],
+      ]);
+      await offline.run(force: true);
+      await settle();
+      expect(
+        vault
+            .contentFiles(work.id)
+            .where((f) => f.offlinePath != null)
+            .map((f) => f.fileId),
+        unorderedEquals([files[0], files[2], files[4], files[5]]),
+      );
+    },
+  );
+
+  test('an explicitly retained automatic copy cannot be cleaned up', () async {
+    final scenario = await cleanupScenario();
+    await downloads.download(theWork(), only: {scenario.first});
+    await settle();
+    await scenario.sync.syncWith(settings.peers.single);
+    await scenario.offline.run(force: true);
+    expect(await File(scenario.path).exists(), isTrue);
+  });
 
   test(
     'consumed copy is retained until its own checkpoint has a durable server receipt',

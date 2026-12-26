@@ -87,7 +87,9 @@ class PeerLibraries extends ChangeNotifier {
     PeerAddressDiscovery? discovery,
   }) : _connect = connect ?? _defaultConnect,
        _storageRoot = storageRoot ?? getApplicationSupportDirectory,
-       _discovery = discovery ?? const PeerAddressDiscovery();
+       _discovery = discovery ?? const PeerAddressDiscovery() {
+    library.addListener(_listenForEdits);
+  }
 
   final AppSettings settings;
   final LibraryController library;
@@ -95,12 +97,146 @@ class PeerLibraries extends ChangeNotifier {
   final Future<Directory> Function() _storageRoot;
   final PeerAddressDiscovery _discovery;
 
-  /// Server, für die in diesem Lauf schon gesucht wurde.
-  ///
-  /// Ein Netz abzuklappern kostet Sekunden. Wer gerade ausgeschaltet ist,
-  /// bleibt es meistens auch beim nächsten Herzschlag zwanzig Sekunden
-  /// später — die Suche gehört an den Versuch, nicht an die Wiederholung.
-  final Set<String> _searched = <String>{};
+  final _locating = <String>{};
+  final _searchAfter = <String, DateTime>{};
+  final _unavailable = <String, DateTime>{};
+  final _feeds = <String, FundusRemoteClient>{};
+  final _feedRetry = <String, DateTime>{};
+  final _online = <String>{};
+  bool _disposed = false;
+  bool live(String serverId) => _online.contains(serverId);
+  String? Function()? playingSource;
+
+  FundusLibrary? _observed;
+  StreamSubscription<void>? _edits;
+  Timer? _pendingEdit;
+  void _listenForEdits() {
+    final current = library.library;
+    final target =
+        _foreground &&
+            !_disposed &&
+            _online.isNotEmpty &&
+            current?.isPrimaryProfile == true &&
+            settings.liveSync
+        ? current
+        : null;
+    if (identical(target, _observed)) return;
+    _observed = target;
+    unawaited(_edits?.cancel());
+    _pendingEdit?.cancel();
+    _edits = target?.annotationUpdates.listen((_) {
+      _pendingEdit?.cancel();
+      _pendingEdit = Timer(const Duration(milliseconds: 600), () {
+        if (!_disposed && _foreground && identical(_observed, target)) {
+          onChanges?.call();
+        }
+      });
+    });
+  }
+
+  void _stopFeed(String id) {
+    _online.remove(id);
+    _listenForEdits();
+    _feeds.remove(id)?.close();
+  }
+
+  void _watch(ConnectedPeer first) {
+    final peer = first.peer;
+    final id = peer.serverId;
+    if (peer.isGuest ||
+        !settings.liveSync ||
+        !first.client.supportsLiveChanges ||
+        _feeds.containsKey(id) ||
+        (_feedRetry[id]?.isAfter(DateTime.now()) ?? false)) {
+      return;
+    }
+    final feed = _connect(peer);
+    _feeds[id] = feed;
+    unawaited(() async {
+      try {
+        await for (final digest in feed.changes()) {
+          if (_disposed ||
+              !_foreground ||
+              !identical(_feeds[id], feed) ||
+              !settings.liveSync ||
+              !identical(forSource(first.sourceId), first)) {
+            break;
+          }
+          final changed = first.client.changeHint != digest;
+          first.client.changeHint = digest;
+          final connected = _online.add(id);
+          if (connected) _listenForEdits();
+          for (final e in _connected.values.where(
+            (e) => e.peer.serverId == id,
+          )) {
+            e.lastContactAt = DateTime.now();
+          }
+          if (changed) onChanges?.call();
+          if (changed || connected) notifyListeners();
+        }
+      } on Object {
+        // The ordinary polling path remains active for older or sleeping hosts.
+      } finally {
+        if (identical(_feeds[id], feed)) {
+          _stopFeed(id);
+          _feedRetry[id] = DateTime.now().add(const Duration(minutes: 1));
+          if (!_disposed) notifyListeners();
+        }
+      }
+    }());
+  }
+
+  Future<void> setLive(bool value) async {
+    await settings.setLiveSync(value);
+    if (!value) {
+      for (final id in _feeds.keys.toList()) {
+        _stopFeed(id);
+      }
+    } else {
+      _feedRetry.clear();
+      await checkReachability();
+    }
+    if (!_disposed) notifyListeners();
+  }
+
+  Future<NetworkMeasurement> diagnose(PeerConnection peer) async {
+    final client = _connect(peer);
+    try {
+      return await client.diagnose();
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<void> share(PeerConnection peer, bool enabled) async {
+    await settings.setShareStatus(peer, enabled);
+    if (!_foreground || _disposed || peer.isGuest) return;
+    if (enabled) {
+      await checkReachability();
+    } else {
+      final client = _connect(peer);
+      try {
+        await client.ping(status: 'clear');
+      } finally {
+        client.close();
+      }
+    }
+  }
+
+  String? _report(List<ConnectedPeer> group) {
+    final v = library.library;
+    if (v == null ||
+        !v.isPrimaryProfile ||
+        !settings.shareStatus(group.first.peer)) {
+      return null;
+    }
+    final playing = playingSource?.call();
+    final bytes = group.fold<int>(
+      0,
+      (n, e) => n + v.offlineMediaBytes(e.sourceId),
+    );
+    return '${group.any((e) => e.sourceId == playing) ? 1 : 0},$bytes';
+  }
 
   static FundusRemoteClient _defaultConnect(PeerConnection peer) =>
       FundusRemoteClient(
@@ -221,7 +357,7 @@ class PeerLibraries extends ChangeNotifier {
     _failure = null;
     notifyListeners();
     final opened = await _open(peer, mirror: mirror);
-    if (opened) _startPulse();
+    if (opened || _unavailable.isNotEmpty) _startPulse();
     _busy = false;
     notifyListeners();
     return opened;
@@ -231,26 +367,54 @@ class PeerLibraries extends ChangeNotifier {
     if (!await ensureShellVault()) return false;
     final vault = library.library;
     if (vault == null) return false;
+    _searchAfter.remove(peer.serverId);
+    _retryAt.removeWhere((k, _) => k.$1 == peer.serverId);
     return _attempt(peer, mirror: mirror, mayRelocate: true);
   }
 
-  /// Sucht den Server im Netz, wenn er unter seiner Adresse nicht mehr da ist.
-  ///
-  /// Gesucht wird nur einmal je Lauf und nur mit gepinntem Zertifikat; was
-  /// dabei zu beachten ist, steht bei [PeerAddressDiscovery].
+  /// Rediscover only this paired server via its pinned mDNS identity.
   Future<bool> _relocate(PeerConnection peer, {required bool mirror}) async {
-    if (!_searched.add(peer.serverId)) return false;
-    final found = await _discovery.locate(peer);
-    if (found == null || found == peer.baseUrl) return false;
-    final moved = peer.copyWith(baseUrl: found);
-    await settings.savePeer(moved);
-    FundusLog.instance.info('peer.relocated', {
-      'server': peer.serverId,
-      // Die Adresse selbst steht bewusst nicht im Protokoll: sie sagt, wo
-      // dieses Gerät zu Hause ist.
-      'action': 'address_updated',
-    });
-    return _attempt(moved, mirror: mirror, mayRelocate: false);
+    final id = peer.serverId;
+    if (!_foreground ||
+        _disposed ||
+        peer.certificateFingerprint.isEmpty ||
+        (_searchAfter[id]?.isAfter(DateTime.now()) ?? false) ||
+        !_locating.add(id)) {
+      return false;
+    }
+    final vault = library.library;
+    _searchAfter[id] = DateTime.now().add(const Duration(minutes: 2));
+    try {
+      final found = await _discovery.locate(peer);
+      if (_disposed ||
+          !_foreground ||
+          !identical(vault, library.library) ||
+          found == null ||
+          found == peer.baseUrl) {
+        return false;
+      }
+      final current = settings.peers.where((p) => p.serverId == id).firstOrNull;
+      if (current == null ||
+          current.token != peer.token ||
+          current.baseUrl != peer.baseUrl ||
+          current.certificateFingerprint != peer.certificateFingerprint) {
+        return false;
+      }
+      final moved = current.copyWith(baseUrl: found);
+      final opened = await _attempt(moved, mirror: mirror, mayRelocate: false);
+      if (opened) {
+        FundusLog.instance.info('peer.relocated', {
+          'server': id,
+          'action': 'address_updated',
+        });
+        onChanges?.call();
+      }
+      return opened;
+    } on Object {
+      return false;
+    } finally {
+      _locating.remove(id);
+    }
   }
 
   Future<bool> _attempt(
@@ -264,6 +428,19 @@ class PeerLibraries extends ChangeNotifier {
     final discovery = _connect(peer);
     try {
       final offered = await discovery.libraries();
+      if (_disposed ||
+          !identical(vault, library.library) ||
+          (!mayRelocate &&
+              (!_foreground ||
+                  !settings.peers.any(
+                    (p) =>
+                        p.serverId == peer.serverId &&
+                        p.token == peer.token &&
+                        p.certificateFingerprint == peer.certificateFingerprint,
+                  )))) {
+        discovery.close();
+        return false;
+      }
       if (offered.isEmpty) {
         discovery.close();
         _failure =
@@ -296,6 +473,7 @@ class PeerLibraries extends ChangeNotifier {
                 existing.peer.certificateFingerprint !=
                     peer.certificateFingerprint ||
                 existing.peer.baseUrl != peer.baseUrl)) {
+          _stopFeed(peer.serverId);
           _connected.remove(existing.sourceId);
           await existing.close();
         } else if (existing != null) {
@@ -374,7 +552,8 @@ class PeerLibraries extends ChangeNotifier {
       await library.refreshAsync();
       // Erreichbar: eine spätere Suche darf wieder stattfinden, falls dieser
       // Server noch einmal umzieht.
-      _searched.remove(peer.serverId);
+      _searchAfter.remove(peer.serverId);
+      _unavailable.remove(peer.serverId);
       return true;
     } on FundusRemoteException catch (error) {
       discovery.close();
@@ -385,6 +564,15 @@ class PeerLibraries extends ChangeNotifier {
           error.isTransient &&
           await _relocate(peer, mirror: mirror)) {
         return true;
+      }
+      if (error.isTransient &&
+          peer.certificateFingerprint.isNotEmpty &&
+          peerFor(peer.serverId) == null) {
+        _unavailable[peer.serverId] = DateTime.now().add(
+          const Duration(minutes: 1),
+        );
+      } else {
+        _unavailable.remove(peer.serverId);
       }
       _failure = error.message;
       await _markUnreachable(peer, refused: error.statusCode == 401);
@@ -422,7 +610,7 @@ class PeerLibraries extends ChangeNotifier {
     _failure = null;
     // Wer von Hand auffrischt, will es wissen — und hat vielleicht gerade den
     // Server eingeschaltet, den die letzte Suche nicht gefunden hat.
-    _searched.clear();
+    _searchAfter.clear();
     notifyListeners();
     // Asking /libraries again is important: the server's selection and the
     // per-device allow-list can change while the first proxy remains green.
@@ -580,6 +768,8 @@ class PeerLibraries extends ChangeNotifier {
   /// Lets go of one machine. Its works stay in the index — that is what
   /// makes the library readable when nothing answers.
   Future<void> disconnect(String serverId) async {
+    _stopFeed(serverId);
+    _unavailable.remove(serverId);
     final entries = _connected.values
         .where((entry) => entry.peer.serverId == serverId)
         .toList(growable: false);
@@ -588,8 +778,8 @@ class PeerLibraries extends ChangeNotifier {
       await entry.close();
       library.library?.setSourceReachable(entry.sourceId, reachable: false);
     }
-    await library.refreshAsync();
-    if (_connected.isEmpty) _stopPulse();
+    if (entries.isNotEmpty) await library.refreshAsync();
+    if (_connected.isEmpty && _unavailable.isEmpty) _stopPulse();
     notifyListeners();
   }
 
@@ -617,6 +807,7 @@ class PeerLibraries extends ChangeNotifier {
   }
 
   Future<void> closeAll() async {
+    _unavailable.clear();
     _stopPulse();
     for (final entry in _connected.values) {
       await entry.close();
@@ -628,6 +819,9 @@ class PeerLibraries extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
+    library.removeListener(_listenForEdits);
+    _listenForEdits();
     _stopPulse();
     for (final entry in _connected.values) {
       unawaited(entry.close());
@@ -677,13 +871,42 @@ class PeerLibraries extends ChangeNotifier {
   void _startPulse() {
     if (!_foreground) return;
     _pulse ??= Timer.periodic(heartbeat, (_) => unawaited(checkReachability()));
+    if (settings.liveSync ||
+        connected.any((e) => settings.shareStatus(e.peer))) {
+      unawaited(checkReachability());
+    }
   }
 
   /// A single authenticated ping covers all libraries on the same connection.
   Future<void> checkReachability() async {
-    if (!_foreground || _checkingReachability) return;
+    if (!_foreground ||
+        _disposed ||
+        _checkingReachability ||
+        library.library == null) {
+      return;
+    }
     _checkingReachability = true;
+    var updated = false;
     try {
+      if (!_busy) {
+        for (final id in _unavailable.keys.toList()) {
+          if (_disposed || !_foreground || _busy) return;
+          final peer = settings.peers
+              .where((p) => p.serverId == id)
+              .firstOrNull;
+          if (peer == null || peerFor(id) != null) {
+            _unavailable.remove(id);
+            continue;
+          }
+          if (_unavailable[id]?.isAfter(DateTime.now()) ?? true) continue;
+          _unavailable[id] = DateTime.now().add(const Duration(minutes: 2));
+          updated = true;
+          if (await _attempt(peer, mirror: true, mayRelocate: true)) {
+            _failure = null;
+            onChanges?.call();
+          }
+        }
+      }
       final groups = <(String, String, String, String), List<ConnectedPeer>>{};
       for (final entry in _connected.values) {
         final p = entry.peer;
@@ -698,11 +921,27 @@ class PeerLibraries extends ChangeNotifier {
           final key = group.key;
           final due = _retryAt[key];
           if (due != null && due.isAfter(DateTime.now())) return;
-          final client = group.value.first.client;
+          final first = group.value.first;
+          final peer = first.peer;
+          final client = first.client;
           final last = client.changeHint;
-          final ok = await client.ping();
+          String? status;
+          try {
+            status = _report(group.value);
+          } on Object {
+            // A storage read failure cannot turn into a connectivity failure.
+          }
+          if (live(peer.serverId) &&
+              status == null &&
+              first.connection == FundusConnectionState.connected) {
+            return;
+          }
+          updated = true;
+          final ok = await client.ping(status: status);
           if (!_foreground || _pulse == null) return;
+          if (!identical(_connected[first.sourceId], first)) return;
           if (ok) {
+            _watch(first);
             if (client.changeHint != null &&
                 last != client.changeHint &&
                 group.value.any(
@@ -713,6 +952,12 @@ class PeerLibraries extends ChangeNotifier {
             _retryAt.remove(key);
             _misses.remove(key);
           } else {
+            _stopFeed(peer.serverId);
+            if (!client.accessDenied &&
+                !_busy &&
+                await _relocate(peer, mirror: true)) {
+              return;
+            }
             final failures = ((_misses[key] ?? 0) + 1).clamp(1, 4);
             _misses[key] = failures;
             _retryAt[key] = DateTime.now().add(
@@ -724,18 +969,24 @@ class PeerLibraries extends ChangeNotifier {
             if (ok) {
               entry.lastContactAt = DateTime.now();
               entry.refused = false;
+            } else {
+              entry.refused = client.accessDenied;
+              entry.lastContactAt = null;
             }
             library.library?.setSourceReachable(entry.sourceId, reachable: ok);
           }
         }),
       );
-      if (_foreground && _pulse != null) notifyListeners();
+      if (updated && _foreground && _pulse != null) notifyListeners();
     } finally {
       _checkingReachability = false;
     }
   }
 
   void _stopPulse() {
+    for (final id in _feeds.keys.toList()) {
+      _stopFeed(id);
+    }
     _retryAt.clear();
     _misses.clear();
     _pulse?.cancel();

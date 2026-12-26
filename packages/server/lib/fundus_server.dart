@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:typed_data';
 import 'dart:convert';
 import 'dart:io';
 
@@ -191,6 +193,39 @@ final class ServerActivity {
   final _slots = <String, int>{};
   final _bytes = <String, int>{};
   int bytesFor(String id) => _bytes[id] ?? 0;
+  final _reports = <String, ({DateTime at, bool playing, int bytes})>{};
+  final _playingStreams = <String, int>{};
+  int streamsFor(String id) => _playingStreams[id] ?? 0;
+  int downloadsFor(String id) => (_streaming[id] ?? 0) - streamsFor(id);
+  DateTime? lastSeen(String id) => _seen[id];
+  void contact(String id) => _seen[id] = DateTime.now();
+  ({DateTime at, bool playing, int bytes})? statusFor(
+    String id, {
+    DateTime? now,
+  }) {
+    final status = _reports[id];
+    if (status == null ||
+        (now ?? DateTime.now()).difference(status.at) >=
+            const Duration(seconds: 55)) {
+      return null;
+    }
+    return status;
+  }
+
+  void report(String id, String? raw) {
+    if (raw == null) return;
+    if (raw == 'clear') {
+      _reports.remove(id);
+      return;
+    }
+    if (!RegExp(r'^[01],[0-9]{1,16}$').hasMatch(raw)) return;
+    _reports[id] = (
+      at: DateTime.now(),
+      playing: raw.startsWith('1,'),
+      bytes: int.parse(raw.substring(2)),
+    );
+  }
+
   int _players = 0;
   // Reserve byte time synchronously so concurrent requests share one budget.
   Future<void> _pace(String? device, int bytes, bool download) async {
@@ -246,6 +281,9 @@ final class ServerActivity {
       if (!download) _players++;
       if (device != null) {
         _streaming.update(device, (n) => n + 1, ifAbsent: () => 1);
+        if (!download) {
+          _playingStreams.update(device, (n) => n + 1, ifAbsent: () => 1);
+        }
       }
       try {
         await for (final bytes in response.read()) {
@@ -265,6 +303,7 @@ final class ServerActivity {
         if (!download) _players--;
         if (device != null) {
           _streaming.update(device, (n) => n - 1);
+          if (!download) _playingStreams.update(device, (n) => n - 1);
           _seen[device] = DateTime.now();
         }
       }
@@ -354,6 +393,8 @@ final class FundusServerHandler {
       ..get('/v1/health', _health)
       ..post('/v1/pairing/claim', _claimPairing)
       ..get('/v1/capabilities', _capabilities)
+      ..get('/v1/changes', _changeStream)
+      ..get('/v1/diagnostics', _diagnostics)
       ..get('/v1/tts/model', _speechModelManifest)
       ..get('/v1/tts/models/<modelId>/files/<index>', _speechModelFile)
       ..get('/v1/libraries', _libraries)
@@ -628,48 +669,167 @@ final class FundusServerHandler {
     }
   }
 
-  Response _capabilities(Request request) => _json({
-    if (request.url.queryParameters['hint'] == '1')
-      'change_hint': sha256
-          .convert(
-            utf8.encode(
-              jsonEncode([
-                for (final e in registry.libraries)
-                  if (e.isUsable && _canAccessLibrary(request, e.id))
-                    [
-                      e._session,
-                      _canViewAdult(request),
-                      e.library.personalHead(protected: _canViewAdult(request)),
-                    ],
-              ]),
+  static final _sample = Uint8List(512 * 1024);
+  Response _diagnostics(Request request) => Response.ok(
+    request.url.queryParameters['sample'] == '1' ? _sample : const <int>[1],
+    headers: const {
+      'content-type': 'application/octet-stream',
+      'cache-control': 'no-store, no-transform',
+    },
+  );
+
+  final _listeners = <String, void Function()>{};
+
+  /// Only the visibility-filtered digest crosses this channel. Reconciliation
+  /// uses the ordinary authenticated, revision-checked routes.
+  Response _changeStream(Request request) {
+    final device = request.context['fundus_device_id'] as String?;
+    final key = device == null ? 'host' : 'device/$device';
+    final bearer = request.headers['authorization']!.substring(7);
+    final watched = registry.libraries
+        .where((e) => e.isUsable && _canAccessLibrary(request, e.id))
+        .toList();
+    final subscriptions = <StreamSubscription<void>>[];
+    Timer? pending, pulse;
+    String? last;
+    late StreamController<List<int>> output;
+    bool stopped = false;
+    void stop() {
+      if (stopped) return;
+      stopped = true;
+      _listeners.remove(key);
+      pending?.cancel();
+      pulse?.cancel();
+      for (final sub in subscriptions) {
+        unawaited(sub.cancel());
+      }
+      unawaited(output.close());
+    }
+
+    void send({bool heartbeat = false}) {
+      if (stopped) return;
+      if (output.isPaused) {
+        if (heartbeat) stop();
+        return;
+      }
+      try {
+        if (device != null &&
+            (pairingAuthority?.authorizeDevice(bearer) != device ||
+                pairingAuthority?.adultExplicitAllowed(device) !=
+                    _canViewAdult(request))) {
+          stop();
+          return;
+        }
+        final current = registry.libraries
+            .where((e) => e.isUsable && _canAccessLibrary(request, e.id))
+            .toSet();
+        if (current.length != watched.length || !current.containsAll(watched)) {
+          stop();
+          return;
+        }
+        final hint = _changeHint(request);
+        if (hint != last || heartbeat) {
+          if (device != null) activity?.contact(device);
+          output.add(utf8.encode('data: $hint\n\n'));
+          last = hint;
+        }
+      } on Object {
+        stop();
+      }
+    }
+
+    output = StreamController<List<int>>(
+      onListen: () {
+        _listeners[key]?.call();
+        _listeners[key] = stop;
+        for (final entry in watched) {
+          if (!entry.isUsable) {
+            stop();
+            return;
+          }
+          subscriptions.add(
+            entry.library.personalChanges.listen(
+              (_) {
+                pending ??= Timer(const Duration(milliseconds: 350), () {
+                  pending = null;
+                  send();
+                });
+              },
+              onDone: stop,
+              onError: (Object _) => stop(),
             ),
-          )
-          .toString(),
-    'server_id': serverId,
-    'server_name': serverName,
-    'api_version': 1,
-    'library_format_version': LibraryManifest.currentFormatVersion,
-    'min_reader_version': LibraryManifest.currentReaderVersion,
-    'capabilities': [
-      'multiple_libraries',
-      'work_browse',
-      'cover',
-      'chapters',
-      'range_streaming',
-      'comic_pages',
-      'progress',
-      'progress_history',
-      'playlists',
-      'playlist_revisions',
-      'playback_session',
-      'playback_session_revisions',
-      'annotations',
-      'portable_reader_profiles',
-      'publication_manifests',
-      'speech_model_transfer',
-      if (remoteControl != null) 'remote_control',
-    ],
-  });
+          );
+        }
+        pulse = Timer.periodic(
+          const Duration(seconds: 25),
+          (_) => send(heartbeat: true),
+        );
+        send();
+      },
+      onCancel: stop,
+    );
+    return Response.ok(
+      output.stream,
+      headers: const {
+        'content-type': 'text/event-stream',
+        'cache-control': 'no-store, no-transform',
+      },
+      context: const {'shelf.io.buffer_output': false},
+    );
+  }
+
+  String _changeHint(Request request) => sha256
+      .convert(
+        utf8.encode(
+          jsonEncode([
+            for (final e in registry.libraries)
+              if (e.isUsable && _canAccessLibrary(request, e.id))
+                [
+                  e._session,
+                  _canViewAdult(request),
+                  e.library.personalHead(protected: _canViewAdult(request)),
+                ],
+          ]),
+        ),
+      )
+      .toString();
+
+  Response _capabilities(Request request) {
+    final device = request.context['fundus_device_id'] as String?;
+    if (device != null) {
+      activity?.report(device, request.headers['x-fundus-status']);
+    }
+    return _json({
+      if (request.url.queryParameters['hint'] == '1')
+        'change_hint': _changeHint(request),
+      'server_id': serverId,
+      'server_name': serverName,
+      'api_version': 1,
+      'library_format_version': LibraryManifest.currentFormatVersion,
+      'min_reader_version': LibraryManifest.currentReaderVersion,
+      'capabilities': [
+        'live_changes',
+        'network_diagnostics',
+        'multiple_libraries',
+        'work_browse',
+        'cover',
+        'chapters',
+        'range_streaming',
+        'comic_pages',
+        'progress',
+        'progress_history',
+        'playlists',
+        'playlist_revisions',
+        'playback_session',
+        'playback_session_revisions',
+        'annotations',
+        'portable_reader_profiles',
+        'publication_manifests',
+        'speech_model_transfer',
+        if (remoteControl != null) 'remote_control',
+      ],
+    });
+  }
 
   /// Only a paired device that was explicitly granted it may steer playback.
   bool _mayControl(Request request) {

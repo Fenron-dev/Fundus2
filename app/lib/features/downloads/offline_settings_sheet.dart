@@ -48,6 +48,7 @@ class _OfflineSettingsState extends State<_OfflineSettings> {
   final _budget = TextEditingController();
   bool _enabled = false, _wifi = true, _charging = false, _workSelected = false;
   bool _removeConsumed = false;
+  int _playAhead = 0;
   bool _busy = false;
   String? _error;
   String? _libraryId;
@@ -66,6 +67,7 @@ class _OfflineSettingsState extends State<_OfflineSettings> {
       _wifi = policy.wifiOnly;
       _charging = policy.chargingOnly;
       _removeConsumed = policy.removeConsumed;
+      _playAhead = policy.playAhead;
       _rules.addAll(widget.scope.offline.rules);
       _shelves = widget.scope.savedViews;
       _loadingShelves = _loadShelves();
@@ -111,6 +113,7 @@ class _OfflineSettingsState extends State<_OfflineSettings> {
     wifiOnly: _wifi,
     chargingOnly: _charging,
     removeConsumed: _removeConsumed,
+    playAhead: _playAhead,
   )..validate();
 
   List<OfflineRule> _selectedRules() => [
@@ -293,6 +296,27 @@ class _OfflineSettingsState extends State<_OfflineSettings> {
                         _plan = null;
                       }),
               ),
+              DropdownButtonFormField<int>(
+                initialValue: _playAhead,
+                isExpanded: true,
+                decoration: const InputDecoration(
+                  labelText: 'Beim Abspielen vorladen',
+                ),
+                items: const [
+                  DropdownMenuItem(value: 0, child: Text('Aus')),
+                  DropdownMenuItem(value: 1, child: Text('Eine Folge voraus')),
+                  DropdownMenuItem(value: 2, child: Text('Zwei Folgen voraus')),
+                ],
+                onChanged: _busy
+                    ? null
+                    : (n) => setState(() {
+                        _playAhead = n ?? 0;
+                        _plan = null;
+                      }),
+              ),
+              const Text(
+                'Nach acht Sekunden Wiedergabe die nächsten ungespielten Dateien derselben Serie, desselben Podcasts oder Hörbuchs laden. Funktioniert im Standardprofil auch ohne feste Regel. Die laufende Folge zählt nicht mit.',
+              ),
               TextField(
                 controller: _count,
                 enabled: !_busy,
@@ -343,7 +367,7 @@ class _OfflineSettingsState extends State<_OfflineSettings> {
                   'Konsumierte Offline-Kopien automatisch entfernen',
                 ),
                 subtitle: const Text(
-                  'Nur ausdrücklich abgeschlossene Dateien, nach bestätigtem Speichern des eigenen Abschlussstands am zuständigen Server. Geöffnete Werke, kommende Dateien und Originale bleiben erhalten. Kopien ohne verifizierte Dateirevision bleiben bestehen.',
+                  'Nur automatisch geladene, abgeschlossene Dateien nach bestätigtem Serverabgleich. Beim Vorladen bleiben die aktuelle und die vorherige Folge erhalten. Manuelle Downloads, ungeprüfte Kopien und Originale bleiben bestehen.',
                 ),
                 value: _removeConsumed,
                 onChanged: _busy

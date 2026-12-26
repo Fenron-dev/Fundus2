@@ -69,7 +69,20 @@ class _ServerOverviewState extends State<ServerOverview> {
             const Text(
               'Während der Wiedergabe werden Offline-Downloads auf je 1 MiB/s gedrosselt. Das Gerätelimit gilt für alle Medienübertragungen zusammen.',
             ),
-            for (final device in host.pairedDevices)
+            for (final device in host.pairedDevices) ...[
+              const Divider(),
+              Text(device.name, style: Theme.of(context).textTheme.titleSmall),
+              Text(
+                activity.active(device.id)
+                    ? 'Online · ${activity.streamsFor(device.id)} Streams · ${activity.downloadsFor(device.id)} Downloads'
+                    : 'Letzter Kontakt · ${_date(activity.lastSeen(device.id))}',
+              ),
+              if (activity.statusFor(device.id) case final report?)
+                Text(
+                  '${report.playing ? "Wiedergabe aktiv" : "Keine öffentliche Wiedergabe"} · ${(report.bytes / 1048576).toStringAsFixed(1)} MiB offline · ${_date(report.at)}',
+                )
+              else
+                const Text('Kein aktueller Gerätestatus freigegeben.'),
               DropdownButtonFormField<int>(
                 key: ValueKey(
                   '${device.id}/${scope.settings.deviceLimit(device.id)}',
@@ -77,7 +90,7 @@ class _ServerOverviewState extends State<ServerOverview> {
                 initialValue: scope.settings.deviceLimit(device.id),
                 decoration: InputDecoration(
                   labelText:
-                      '${device.name} · ${(activity.bytesFor(device.id) / 1048576).toStringAsFixed(1)} MiB',
+                      'Limit · ${(activity.bytesFor(device.id) / 1048576).toStringAsFixed(1)} MiB gesendet',
                 ),
                 items: [
                   for (final n in {
@@ -102,7 +115,7 @@ class _ServerOverviewState extends State<ServerOverview> {
                   }
                 },
               ),
-
+            ],
             for (final entry in host.libraries.where((l) => l.shared))
               Text(
                 '${entry.name} · ${entry.available ? "erreichbar" : "nicht erreichbar"}',

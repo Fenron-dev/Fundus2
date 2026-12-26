@@ -3024,6 +3024,33 @@ final class FundusDatabase {
     ];
   }
 
+  Stream<void> get annotationUpdates => _database.updates
+      .where((e) => e.tableName == 'annotation_changes')
+      .map((_) {});
+
+  Stream<void> get personalChanges => _database.updates
+      .where(
+        (event) =>
+            event.tableName == 'progress_revisions' ||
+            event.tableName == 'annotation_changes',
+      )
+      .map((_) {});
+
+  /// Only the peer's own unprotected, indexed offline media.
+  int offlineMediaBytes(String source) =>
+      _database
+              .select(
+                '''
+      SELECT COALESCE(SUM(size),0) AS bytes FROM files f
+      WHERE offline_path IS NOT NULL AND size>0 AND EXISTS (
+        SELECT 1 FROM work_files a JOIN works w ON w.id=a.work_id
+        WHERE a.file_id=f.id AND w.source_id=? AND
+        COALESCE(json_extract(w.metadata_json,'\$.content_sensitivity'),'')!='adult_explicit')''',
+                [source],
+              )
+              .single['bytes']
+          as int;
+
   String personalHead({required bool protected}) {
     int latest(String table, String key) {
       if (!tableExists(table)) return 0;

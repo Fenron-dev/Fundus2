@@ -9,6 +9,7 @@ import 'package:fundus_design/fundus_design.dart';
 import 'package:path/path.dart' as p;
 
 import '../app/fundus_log.dart';
+import '../app/app_settings.dart';
 import '../media/peer_file_cache.dart';
 import 'library_controller.dart';
 import 'work_view.dart';
@@ -155,11 +156,16 @@ class DownloadController extends ChangeNotifier {
   /// them for a library.
   final Future<Directory> Function() storageRoot;
   FundusLibrary? _boundHandle;
+  AppSettings? ownership;
+  final _manual = <String>{};
+  static String copyOwner(FundusLibrary vault, String workId) =>
+      jsonEncode([vault.root.absolute.path, vault.profileKey, workId]);
 
   void _libraryChanged() {
     final current = library.library;
     if (identical(current, _boundHandle)) return;
     _boundHandle = current;
+    _manual.clear();
     _generations.clear();
     _jobs.clear();
     _wanted.clear();
@@ -315,6 +321,13 @@ class DownloadController extends ChangeNotifier {
   }) async {
     final vault = library.library;
     if (vault == null || _proxyFor(work.id) == null) return;
+    if (mayTransfer == null) {
+      final ids =
+          only ?? vault.contentFiles(work.id).map((f) => f.fileId).toSet();
+      _manual.addAll(ids);
+      await ownership?.recordCopies(ids, null);
+      if (!identical(vault, library.library) || _disposed) return;
+    }
     final previous = _jobs[work.id];
     // A failed job is history, not a lock. Keeping it in the map used to make
     // the visible „Erneut“ action a no-op forever after the first timeout.
@@ -474,6 +487,8 @@ class DownloadController extends ChangeNotifier {
         }
         if (identical(library.library, vault)) {
           vault.clearOfflineCopy(file.fileId);
+          _manual.remove(file.fileId);
+          await ownership?.recordCopies([file.fileId], null);
         }
       } on FileSystemException {
         // Keep a failed/unverified copy registered.
@@ -663,6 +678,13 @@ class DownloadController extends ChangeNotifier {
         // dessen Löschung der Nutzer gerade angestoßen hat.
         if (!current()) return;
         vault.setOfflineCopy(fileId: file.fileId, path: path);
+        if (_transferGuards.containsKey(job.workId) &&
+            !_manual.contains(file.fileId)) {
+          await ownership?.recordCopies([
+            file.fileId,
+          ], copyOwner(vault, job.workId));
+          if (!current()) return;
+        }
         done++;
         bytesDone += file.sizeBytes;
         _update(

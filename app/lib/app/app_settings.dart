@@ -508,6 +508,23 @@ class AppSettings extends ChangeNotifier {
 
   /// Physical offline budgets/rules belong to this installation, not a vault
   /// copied to another phone or an archive disk. Invalid data is not reset.
+  // Unmarked files (including all upgrades) are deliberately treated as manual.
+  bool automaticCopy(String owner, String fileId) =>
+      (_values['automatic_copies'] as Map?)?[fileId] == owner;
+  Future<void> recordCopies(Iterable<String> ids, String? owner) async {
+    final copies = _map('automatic_copies');
+    bool changed = false;
+    for (final id in ids) {
+      if (owner == null) {
+        if (copies.remove(id) != null) changed = true;
+      } else if (copies[id] != owner) {
+        copies[id] = owner;
+        changed = true;
+      }
+    }
+    if (changed) await _set('automatic_copies', copies);
+  }
+
   OfflinePolicy get offlinePolicy => _values['offline_policy'] == null
       ? const OfflinePolicy()
       : OfflinePolicy.fromJson(_values['offline_policy']);
@@ -650,7 +667,25 @@ class AppSettings extends ChangeNotifier {
     ];
   }
 
+  bool get liveSync => _values['live_sync'] == true;
+  Future<void> setLiveSync(bool value) => _set('live_sync', value);
+
+  bool shareStatus(PeerConnection peer) =>
+      !peer.isGuest &&
+      _map('device_status')[peer.serverId] == peer.certificateFingerprint;
+  Future<void> setShareStatus(PeerConnection peer, bool enabled) =>
+      _set('device_status', {
+        ..._map('device_status'),
+        peer.serverId: enabled && !peer.isGuest
+            ? peer.certificateFingerprint
+            : null,
+      });
+
   Future<void> savePeer(PeerConnection peer) async {
+    final old = peers.where((p) => p.serverId == peer.serverId).firstOrNull;
+    if (old != null && old.token != peer.token && shareStatus(old)) {
+      await setShareStatus(old, false);
+    }
     final others = peers.where((other) => other.serverId != peer.serverId);
     await _set('peers', [
       for (final entry in [...others, peer]) entry.toJson(),
@@ -658,6 +693,7 @@ class AppSettings extends ChangeNotifier {
   }
 
   Future<void> forgetPeer(String serverId) async {
+    await _set('device_status', _map('device_status')..remove(serverId));
     await _set('peers', [
       for (final entry in peers)
         if (entry.serverId != serverId) entry.toJson(),

@@ -62,6 +62,20 @@ final class RemoteWork {
   final List<String> tags;
 }
 
+final class NetworkMeasurement {
+  const NetworkMeasurement(
+    this.latencyMs,
+    this.spreadMs,
+    this.megabitsPerSecond,
+  );
+  final double latencyMs, spreadMs, megabitsPerSecond;
+  String get quality => latencyMs > 200 || megabitsPerSecond < 3
+      ? 'Eingeschränkt'
+      : latencyMs > 70 || spreadMs > 150 || megabitsPerSecond < 15
+      ? 'Mittel'
+      : 'Gut';
+}
+
 /// Talking to another Fundus.
 ///
 /// Only the calls the client actually makes, and each one named after what it
@@ -289,16 +303,110 @@ final class FundusRemoteClient {
   /// other side that this device is still there. The paired-device list on
   /// the far end is kept alive by requests arriving with the token.
   String? changeHint;
-  Future<bool> ping() async {
+  bool supportsLiveChanges = false;
+
+  /// Use a dedicated client so closing it interrupts the socket immediately.
+  Stream<String> changes() async* {
+    final request = http.Request('GET', baseUri.resolve('/v1/changes'))
+      ..followRedirects = false
+      ..headers.addAll({..._headers, 'accept': 'text/event-stream'});
+    final response = await _http.send(request).timeout(timeout);
+    if (response.statusCode != 200 ||
+        response.headers['content-type']?.split(';').first !=
+            'text/event-stream') {
+      await response.stream.listen((_) {}).cancel();
+      throw FundusRemoteException(
+        'Live-Abgleich nicht verfügbar.',
+        statusCode: response.statusCode,
+      );
+    }
+    final row = <int>[];
+    final digest = RegExp(r'^data: ([0-9a-f]{64})$');
+    await for (final chunk in response.stream.timeout(
+      const Duration(seconds: 55),
+    )) {
+      for (final byte in chunk) {
+        if (byte == 10) {
+          if (row.isNotEmpty) {
+            final match = digest.firstMatch(ascii.decode(row).trimRight());
+            if (match == null) {
+              throw const FormatException('Ungültiger Änderungshinweis.');
+            }
+            yield match[1]!;
+            row.clear();
+          }
+        } else {
+          if (row.length >= 96) {
+            throw const FormatException('Änderungshinweis zu lang.');
+          }
+          row.add(byte);
+        }
+      }
+    }
+  }
+
+  /// User-initiated test. Three small authenticated round trips, then one
+  /// bounded, uncompressed sample on the same connection.
+  Future<NetworkMeasurement> diagnose() async {
+    Future<int> measure(bool sample) async {
+      final clock = Stopwatch()..start();
+      final request =
+          http.Request(
+              'GET',
+              baseUri.resolve('/v1/diagnostics${sample ? "?sample=1" : ""}'),
+            )
+            ..followRedirects = false
+            ..headers.addAll({..._headers, 'accept-encoding': 'identity'});
+      final response = await _http.send(request).timeout(timeout);
+      final expected = sample ? 512 * 1024 : 1;
+      if (response.statusCode != 200 ||
+          (response.contentLength != null &&
+              response.contentLength != expected)) {
+        await response.stream.listen((_) {}).cancel();
+        throw FundusRemoteException(
+          'Verbindung oder Serverversion prüfen.',
+          statusCode: response.statusCode,
+        );
+      }
+      var count = 0;
+      await for (final part in response.stream.timeout(timeout)) {
+        count += part.length;
+        if (count > expected || clock.elapsed > timeout) {
+          throw const FundusRemoteException('Messung abgebrochen.');
+        }
+      }
+      if (count != expected) {
+        throw const FundusRemoteException('Testdaten unvollständig.');
+      }
+      return clock.elapsedMicroseconds.clamp(1, 1 << 52);
+    }
+
+    final times = [for (var i = 0; i < 3; i++) await measure(false)]..sort();
+    return NetworkMeasurement(
+      times[1] / 1000,
+      (times.last - times.first) / 1000,
+      512 * 1024 * 8 / await measure(true),
+    );
+  }
+
+  Future<bool> ping({String? status}) async {
     try {
-      final info = await _get('/v1/capabilities', query: const {'hint': '1'});
+      accessDenied = false;
+      final info = await _getBounded(
+        '/v1/capabilities?hint=1',
+        maxBytes: 64 * 1024,
+        deviceStatus: status,
+        deadline: const Duration(seconds: 6),
+      );
       changeHint = info['change_hint'] as String?;
       final capabilities = info['capabilities'];
+      supportsLiveChanges =
+          capabilities is List && capabilities.contains('live_changes');
       _supportsPublicationManifests =
           capabilities is List &&
           capabilities.contains('publication_manifests');
       return true;
-    } on FundusRemoteException {
+    } on Object {
       return false;
     }
   }
@@ -1219,12 +1327,19 @@ final class FundusRemoteClient {
   Future<Map<String, Object?>> _getBounded(
     String path, {
     required int maxBytes,
+    String? deviceStatus,
+    Duration? deadline,
   }) async {
+    final limit = deadline ?? timeout;
     try {
       final request = http.Request('GET', baseUri.resolve(path))
         ..followRedirects = false
-        ..headers.addAll({..._headers, 'accept-encoding': 'identity'});
-      final response = await _http.send(request).timeout(timeout);
+        ..headers.addAll({
+          ..._headers,
+          'accept-encoding': 'identity',
+          'x-fundus-status': ?deviceStatus,
+        });
+      final response = await _http.send(request).timeout(limit);
       if ((response.contentLength ?? 0) > maxBytes) {
         await response.stream.listen((_) {}).cancel();
         throw const FundusRemoteException(
@@ -1233,7 +1348,7 @@ final class FundusRemoteClient {
         );
       }
       final bytes = BytesBuilder(copy: false);
-      await for (final chunk in response.stream.timeout(timeout)) {
+      await for (final chunk in response.stream.timeout(limit)) {
         if (bytes.length + chunk.length > maxBytes) {
           throw const FundusRemoteException(
             'Die Antwort überschreitet die Größenbegrenzung.',
@@ -1242,7 +1357,7 @@ final class FundusRemoteClient {
         }
         bytes.add(chunk);
       }
-      return _decode(
+      return _checked(
         http.Response.bytes(
           bytes.takeBytes(),
           response.statusCode,

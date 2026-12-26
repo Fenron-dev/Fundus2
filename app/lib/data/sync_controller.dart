@@ -47,6 +47,7 @@ class SyncController extends ChangeNotifier {
   }
 
   bool get isBusy => _busy;
+  bool get pulling => _pullInFlight != null;
   String? get failure => _failure;
   List<PeerConnection> get peers => settings.peers;
   List<PeerConnection> get syncPeers => peers.where((p) => !p.isGuest).toList();

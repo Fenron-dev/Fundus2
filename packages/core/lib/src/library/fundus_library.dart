@@ -2673,6 +2673,10 @@ final class FundusLibrary {
     int limit = 500,
   }) => _database.progressChangedSince(since, limit: limit);
 
+  Stream<void> get annotationUpdates => _database.annotationUpdates;
+  Stream<void> get personalChanges => _database.personalChanges;
+  int offlineMediaBytes(String source) => _database.offlineMediaBytes(source);
+
   String personalHead({required bool protected}) =>
       _database.personalHead(protected: protected);
 

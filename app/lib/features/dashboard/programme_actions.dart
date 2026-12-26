@@ -210,6 +210,7 @@ class _OfflinePreviewState extends State<_OfflinePreview> {
       wifiOnly: existing.wifiOnly,
       chargingOnly: existing.chargingOnly,
       removeConsumed: existing.removeConsumed,
+      playAhead: existing.playAhead,
     );
     final rule = OfflineRule(
       scope: OfflineRuleScope.shelf,

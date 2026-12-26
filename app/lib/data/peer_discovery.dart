@@ -71,9 +71,31 @@ final class PeerAddressDiscovery {
     if (known == null || known.scheme != 'https') return null;
 
     final found = await (candidates?.call(peer) ?? _announced(peer));
-    for (final candidate in found) {
-      final address = await _ask(candidate, peer);
-      if (address != null) return address;
+    // Only announced numeric endpoints. Bound the total work and never let
+    // an unreachable IPv6 record delay a working IPv4 address (or vice versa).
+    final addresses = found
+        .toSet()
+        .where(
+          (candidate) =>
+              InternetAddress.tryParse(candidate.host) != null &&
+              candidate.port > 0 &&
+              candidate.port <= 65535,
+        )
+        .take(6);
+    if (addresses.isNotEmpty) {
+      final result = Completer<String?>();
+      var remaining = addresses.length;
+      for (final address in addresses) {
+        unawaited(
+          _ask(address, peer).then((value) {
+            if (!result.isCompleted && (value != null || --remaining == 0)) {
+              result.complete(value);
+            }
+          }),
+        );
+      }
+      final matched = await result.future;
+      if (matched != null) return matched;
     }
     if (!sweepSubnet) return null;
     return _sweep(known, peer);
@@ -82,6 +104,7 @@ final class PeerAddressDiscovery {
   /// Hört, wer sich im Netz als Fundus-Server meldet.
   Future<List<PeerCandidate>> _announced(PeerConnection peer) async {
     final found = <PeerCandidate>[];
+    Timer? settle;
     BonsoirDiscovery? discovery;
     final done = Completer<void>();
     try {
@@ -103,7 +126,11 @@ final class PeerAddressDiscovery {
               final candidate = (host: host, port: service.port);
               if (!found.contains(candidate)) found.add(candidate);
             }
-            if (found.isNotEmpty && !done.isCompleted) done.complete();
+            if (found.isNotEmpty) {
+              settle ??= Timer(const Duration(milliseconds: 300), () {
+                if (!done.isCompleted) done.complete();
+              });
+            }
           default:
             break;
         }
@@ -115,6 +142,7 @@ final class PeerAddressDiscovery {
       // Kein Multicast, keine Berechtigung, keine Unterstützung: dann eben
       // keine Kandidaten. Die gespeicherte Adresse gilt weiter.
     } finally {
+      settle?.cancel();
       try {
         await discovery?.stop();
       } on Object {

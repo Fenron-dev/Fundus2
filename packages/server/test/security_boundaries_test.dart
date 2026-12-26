@@ -13,6 +13,7 @@ void main() {
   late LibraryWorkSummary hidden;
   late FundusLibraryRegistry registry;
   late Handler handler;
+  late ServerActivity activity;
   late FundusPairingAuthority authority;
   setUp(() async {
     root = await Directory.systemTemp.createTemp('fundus-boundaries-');
@@ -42,6 +43,7 @@ void main() {
     );
     handler = FundusServerHandler(
       token: 'host',
+      activity: activity = ServerActivity(),
       serverId: 'test',
       registry: registry,
       pairingAuthority: authority,
@@ -68,6 +70,63 @@ void main() {
       },
       body: body == null ? null : jsonEncode(body),
     ),
+  );
+
+  test(
+    'authenticated dashboard reports do not contain titles or paths',
+    () async {
+      Future<Response> send(String token, String status) async => handler(
+        Request(
+          'GET',
+          Uri.parse('https://localhost/v1/capabilities?hint=1'),
+          headers: {
+            'authorization': 'Bearer $token',
+            'x-fundus-status': status,
+          },
+        ),
+      );
+      expect((await send('invalid', '1,1024')).statusCode, 401);
+      expect(activity.statusFor('restricted'), isNull);
+      final response = await send('limited', '1,1024');
+      expect(response.statusCode, 200);
+      expect(activity.statusFor('restricted')?.bytes, 1024);
+      expect(activity.statusFor('restricted')?.playing, true);
+      expect(await response.readAsString(), isNot(contains('1,1024')));
+      await send('limited', 'clear');
+      expect(activity.statusFor('restricted'), isNull);
+    },
+  );
+
+  test(
+    'live hints stay silent for protected records and stop after revocation',
+    () async {
+      final chunks = <String>[];
+      final response = await handler(
+        Request(
+          'GET',
+          Uri.parse('https://localhost/v1/changes'),
+          headers: {'authorization': 'Bearer limited'},
+        ),
+      );
+      expect(response.statusCode, 200);
+      final events = response.read().transform(utf8.decoder).listen(chunks.add);
+      addTearDown(events.cancel);
+      final closed = events.asFuture<void>();
+      await Future<void>.delayed(Duration.zero);
+      expect(chunks, hasLength(1));
+      expect(chunks.single.trim(), matches(RegExp(r'^data: [0-9a-f]{64}$')));
+      await library.saveWorkNote(hidden.id, 'Private');
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      expect(chunks, hasLength(1));
+      await library.saveWorkNote(visible.id, 'Visible');
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      expect(chunks, hasLength(2));
+      expect(chunks.last, isNot(chunks.first));
+      await authority.revoke('restricted');
+      await library.saveWorkNote(visible.id, 'Later');
+      await closed.timeout(const Duration(seconds: 3));
+      expect(chunks, hasLength(2));
+    },
   );
 
   test('restricted pages do not advance for protected activity', () async {
@@ -141,6 +200,13 @@ void main() {
       );
       expect((await guest('$path/files/$file/content')).statusCode, 200);
       expect((await guest('$path/files/$other/content')).statusCode, 404);
+      for (final endpoint in [
+        'changes',
+        'diagnostics',
+        'diagnostics?sample=1',
+      ]) {
+        expect((await guest(endpoint)).statusCode, 403);
+      }
       for (final uri in [
         'progress',
         'annotations/${visible.id}',

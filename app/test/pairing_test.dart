@@ -4,6 +4,7 @@ import 'package:fundus/app/app_settings.dart';
 import 'package:fundus/app/fundus_scope.dart';
 import 'package:fundus/app/pairing_scanner.dart';
 import 'package:fundus/data/library_controller.dart';
+import 'package:fundus/data/peer_connection.dart';
 import 'package:fundus/features/settings/settings_screen.dart';
 import 'package:fundus_client/fundus_client.dart';
 import 'package:fundus_design/fundus_design.dart';
@@ -49,6 +50,35 @@ void main() {
     );
     await tester.pumpAndSettle();
   }
+
+  testWidgets(
+    'network options default to private and enable live sync explicitly',
+    (tester) async {
+      const peer = PeerConnection(
+        serverId: 'test',
+        name: 'Rechner',
+        baseUrl: 'https://fundus.invalid',
+        token: 'example',
+      );
+      await settings.savePeer(peer);
+      await pumpSettings(tester, scanner: const NoPairingScanner());
+      expect(settings.shareStatus(peer), isFalse);
+      expect(settings.liveSync, isFalse);
+      final live = find.text('Live-Abgleich im Vordergrund');
+      await tester.ensureVisible(live);
+      await tester.tap(live);
+      await tester.pumpAndSettle();
+      expect(settings.liveSync, isTrue);
+      await tester.tap(find.text('Regelmäßiger Abruf'));
+      await tester.pumpAndSettle();
+      expect(find.text('Netzwerk testen'), findsOneWidget);
+      expect(
+        find.text('Gerätestatus mit diesem Server teilen'),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   test('der Kopplungscode passt in einen QR-Code, den man scannen kann', () {
     // So lang, wie er im Betrieb wirklich wird: ein voller Fingerabdruck,

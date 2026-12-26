@@ -273,7 +273,10 @@ class _SyncState extends State<_Sync> {
                           tooltip: 'Abgleichen',
                         ),
                         IconButton(
-                          onPressed: () => sync.forget(peer.serverId),
+                          onPressed: () async {
+                            await scope.peerLibraries.disconnect(peer.serverId);
+                            await sync.forget(peer.serverId);
+                          },
                           icon: Icon(
                             FundusIcons.close,
                             size: FundusIcons.sizeMd,
@@ -299,6 +302,29 @@ class _SyncState extends State<_Sync> {
             ],
           ),
         ),
+        if (sync.peers.any((peer) => !peer.isGuest))
+          SettingsCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Netzwerk und Geräte', style: theme.textTheme.titleMedium),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Live-Abgleich im Vordergrund'),
+                  subtitle: const Text(
+                    'Bei Änderungen an Ständen oder Anmerkungen sofort nachsehen. Eine Verbindung je Server, im Hintergrund getrennt. Der regelmäßige Abruf bleibt als Rückfall aktiv.',
+                  ),
+                  value: scope.settings.liveSync,
+                  onChanged: scope.peerLibraries.setLive,
+                ),
+                for (final peer in sync.peers.where((p) => !p.isGuest))
+                  _NetworkPeer(
+                    key: ValueKey('${peer.serverId}/${peer.baseUrl}'),
+                    peer: peer,
+                  ),
+              ],
+            ),
+          ),
         const TransferCard(),
         if (scope.peerLibraries.hasConnection) _peerLibraryCard(context),
         if (journalPeer != null) ...[
@@ -764,5 +790,92 @@ class _JournalState extends State<_Journal> {
     String two(int number) => number.toString().padLeft(2, '0');
     return '${two(local.day)}.${two(local.month)}. ${two(local.hour)}:'
         '${two(local.minute)}';
+  }
+}
+
+class _NetworkPeer extends StatefulWidget {
+  const _NetworkPeer({super.key, required this.peer});
+  final PeerConnection peer;
+  @override
+  State<_NetworkPeer> createState() => _NetworkPeerState();
+}
+
+class _NetworkPeerState extends State<_NetworkPeer> {
+  bool busy = false;
+  String? result;
+  @override
+  Widget build(BuildContext context) {
+    final scope = FundusScope.of(context);
+    final connections = scope.peerLibraries;
+    final peer = widget.peer;
+    final live = connections.live(peer.serverId);
+    return ExpansionTile(
+      title: Text('Verbindung zu ${peer.name}'),
+      tilePadding: EdgeInsets.zero,
+      subtitle: Text(live ? 'Live verbunden' : 'Regelmäßiger Abruf'),
+      children: [
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Gerätestatus mit diesem Server teilen'),
+          subtitle: const Text(
+            'Nur im Standardprofil und im Vordergrund. Meldet alle 20 Sekunden für diesen Server die Wiedergabe ohne Titel und die Größe ungeschützter Offline-Medien. Der Status verfällt nach 55 Sekunden.',
+          ),
+          value: scope.settings.shareStatus(peer),
+          onChanged: scope.library.library?.isPrimaryProfile == true
+              ? (v) => connections.share(peer, v)
+              : null,
+        ),
+        const Text(
+          'Drei kurze Anfragen und 512 KiB Testdaten. Die Einschätzung gilt für den Weg zu diesem Server.',
+        ),
+        Wrap(
+          children: [
+            TextButton.icon(
+              icon: const Icon(Icons.speed),
+              label: Text(busy ? 'Messung läuft …' : 'Netzwerk testen'),
+              onPressed: busy
+                  ? null
+                  : () async {
+                      setState(() {
+                        busy = true;
+                        result = null;
+                      });
+                      try {
+                        final test = await connections.diagnose(peer);
+                        result =
+                            '${test.quality} · ${test.latencyMs.toStringAsFixed(1)} ms Laufzeit (Median) · ${test.spreadMs.toStringAsFixed(1)} ms Schwankung · ${test.megabitsPerSecond.toStringAsFixed(1)} Mbit/s Download';
+                      } on FundusRemoteException catch (e) {
+                        result = e.statusCode == 404
+                            ? 'Bitte den Server für die Netzwerkdiagnose aktualisieren.'
+                            : e.message;
+                      } on Object {
+                        result =
+                            'Server nicht erreichbar. Verbindung prüfen oder Server erneut suchen.';
+                      } finally {
+                        if (mounted) setState(() => busy = false);
+                      }
+                    },
+            ),
+            TextButton.icon(
+              icon: const Icon(Icons.router),
+              label: const Text('Server erneut suchen'),
+              onPressed: busy || connections.isBusy
+                  ? null
+                  : () async {
+                      final ok = await connections.connect(peer);
+                      if (mounted) {
+                        setState(
+                          () => result = ok
+                              ? 'Server verbunden.'
+                              : connections.failure,
+                        );
+                      }
+                    },
+            ),
+          ],
+        ),
+        if (result != null) Text(result!),
+      ],
+    );
   }
 }

@@ -91,6 +91,113 @@ void main() {
   }
 
   test(
+    'live hints use one foreground channel and diagnose the pinned endpoint',
+    () async {
+      final peer = PeerConnection(
+        serverId: identity.serverId,
+        name: 'Mac',
+        baseUrl: 'https://127.0.0.1:${socket.port}',
+        token: 'geheim',
+        certificateFingerprint: identity.certificateFingerprint,
+      );
+      buildPeers();
+      expect(await peers.connect(peer), isTrue);
+      final test = await peers.diagnose(peer);
+      expect(test.megabitsPerSecond, greaterThan(0));
+      expect(test.latencyMs, greaterThan(0));
+      expect(peers.live(peer.serverId), isFalse);
+      var notices = 0;
+      peers.onChanges = () => notices++;
+      await peers.setLive(true);
+      Future<void> until(bool Function() check) async {
+        for (var i = 0; i < 100 && !check(); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 35));
+        }
+        expect(check(), isTrue);
+      }
+
+      await until(() => peers.live(peer.serverId));
+      final initial = notices;
+      final seen = peers.connected.single.lastContactAt;
+      await peers.checkReachability();
+      expect(
+        peers.connected.single.lastContactAt,
+        seen,
+        reason: 'No additional ping while receiving live events',
+      );
+      final id = theirs.listWorks().first.id;
+      await theirs.saveWorkNote(id, 'Neue Notiz');
+      await until(() => notices > initial);
+      expect(notices, initial + 1);
+      peers.setForeground(false);
+      expect(peers.live(peer.serverId), isFalse);
+      await theirs.saveWorkNote(id, 'Später');
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      expect(notices, initial + 1);
+      peers.setForeground(true);
+      await until(() => peers.live(peer.serverId));
+      final afterResume = notices;
+      await library.library!.saveWorkNote(id, 'Lokale Änderung');
+      await until(() => notices > afterResume);
+      await peers.setLive(false);
+      expect(peers.live(peer.serverId), isFalse);
+    },
+  );
+
+  test(
+    'a heartbeat relocates a running server without changing the source or credentials',
+    () async {
+      final peer = PeerConnection(
+        serverId: identity.serverId,
+        name: 'Mac',
+        baseUrl: 'https://127.0.0.1:${socket.port}',
+        token: 'geheim',
+        certificateFingerprint: identity.certificateFingerprint,
+      );
+      var searches = 0;
+      buildPeers(
+        discovery: PeerAddressDiscovery(
+          candidates: (_) async {
+            searches++;
+            return [(host: '127.0.0.1', port: socket.port)];
+          },
+        ),
+      );
+      expect(await peers.connect(peer), isTrue);
+      final old = peers.connected.single;
+      final context = SecurityContext()
+        ..useCertificateChainBytes(utf8.encode(identity.certificatePem))
+        ..usePrivateKeyBytes(utf8.encode(identity.privateKeyPem));
+      final prior = socket;
+      socket = await shelf_io.serve(
+        FundusServerHandler(
+          token: peer.token,
+          serverId: peer.serverId,
+          registry: FundusLibraryRegistry()..register(theirs, name: 'Mac'),
+        ).handler,
+        InternetAddress.loopbackIPv4,
+        0,
+        securityContext: context,
+      );
+      await prior.close(force: true);
+      await Future.wait([peers.checkReachability(), peers.checkReachability()]);
+      expect(searches, 1);
+      expect(peers.connected.single.sourceId, old.sourceId);
+      expect(settings.peers.single.baseUri.port, socket.port);
+      expect(settings.peers.single.token, peer.token);
+      expect(
+        library.library!
+            .listSources()
+            .where((s) => s.id == old.sourceId)
+            .single
+            .baseUrl,
+        settings.peers.single.baseUrl,
+      );
+      expect(library.works, hasLength(1));
+    },
+  );
+
+  test(
     'ein umgezogener Server wird gefunden und die Adresse gemerkt',
     () async {
       // Die gespeicherte Adresse zeigt auf einen Port, an dem niemand mehr

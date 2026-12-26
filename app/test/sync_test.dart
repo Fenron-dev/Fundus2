@@ -295,6 +295,7 @@ void main() {
     await tester.pump();
 
     expect(find.text('Der andere Rechner'), findsOneWidget);
+    expect(find.text('Verbindung zu Der andere Rechner'), findsOneWidget);
     expect(find.textContaining('14.03. 09:05'), findsOneWidget);
     expect(find.text('Jetzt abgleichen'), findsOneWidget);
     expect(find.widgetWithText(FilledButton, 'Koppeln'), findsOneWidget);
@@ -304,6 +305,7 @@ void main() {
     await tester.pump();
     await tester.pump();
     expect(find.text('Der andere Rechner'), findsNothing);
+    expect(find.text('Verbindung zu Der andere Rechner'), findsNothing);
   });
 }
 

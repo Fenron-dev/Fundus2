@@ -9,6 +9,7 @@ final class OfflinePolicy {
     this.wifiOnly = true,
     this.chargingOnly = false,
     this.removeConsumed = false,
+    this.playAhead = 0,
   });
 
   final bool enabled;
@@ -17,9 +18,14 @@ final class OfflinePolicy {
   final bool wifiOnly;
   final bool chargingOnly;
   final bool removeConsumed;
+  final int playAhead;
 
   void validate() {
-    if (nextFiles < 1 || nextFiles > 500 || storageBudgetBytes < 1) {
+    if (playAhead < 0 ||
+        playAhead > 2 ||
+        nextFiles < 1 ||
+        nextFiles > 500 ||
+        storageBudgetBytes < 1) {
       throw const FormatException(
         'Ungültige Offline-Anzahl oder Speichergrenze.',
       );
@@ -34,6 +40,7 @@ final class OfflinePolicy {
     'wifi_only': wifiOnly,
     'charging_only': chargingOnly,
     'remove_consumed': removeConsumed,
+    'play_ahead': playAhead,
   };
 
   static OfflinePolicy fromJson(Object? value) {
@@ -44,6 +51,7 @@ final class OfflinePolicy {
         value['storage_budget_bytes'] is! int ||
         value['wifi_only'] is! bool ||
         value['charging_only'] is! bool ||
+        (value.containsKey('play_ahead') && value['play_ahead'] is! int) ||
         (value.containsKey('remove_consumed') &&
             value['remove_consumed'] is! bool)) {
       throw const FormatException('Nicht unterstützte Offline-Regel.');
@@ -55,6 +63,7 @@ final class OfflinePolicy {
       wifiOnly: value['wifi_only'] as bool,
       chargingOnly: value['charging_only'] as bool,
       removeConsumed: value['remove_consumed'] == true,
+      playAhead: value['play_ahead'] as int? ?? 0,
     );
     policy.validate();
     return policy;

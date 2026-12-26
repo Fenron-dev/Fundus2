@@ -20,7 +20,9 @@ class OfflineController extends ChangeNotifier {
     required this.downloads,
     Future<OfflineConditions> Function()? conditions,
     this.scheduleAutomatically = true,
+    this.settleTime = const Duration(seconds: 8),
   }) : _conditions = conditions ?? readOfflineConditions {
+    downloads.ownership = settings;
     settings.addListener(_settingsChanged);
     library.addListener(_changed);
     _settingsChanged();
@@ -32,9 +34,98 @@ class OfflineController extends ChangeNotifier {
   final Future<OfflineConditions> Function() _conditions;
   final bool scheduleAutomatically;
   Set<String> Function()? inUseWorkIds;
+  void Function(String workId, String fileId)? onWindowReady;
+  ({FundusLibrary vault, String id, String file})? _playing, _window;
+  Timer? _settle;
+  final Duration settleTime;
+
+  /// Do not start a transfer while the user is skipping through a series.
+  void playback(String? workId, String? fileId) {
+    final vault = library.library;
+    final next = vault == null || workId == null || fileId == null
+        ? null
+        : (vault: vault, id: workId, file: fileId);
+    if (_playing == next) return;
+    _playing = next;
+    _armWindow();
+  }
+
+  void _armWindow() {
+    _settle?.cancel();
+    final item = _playing;
+    if (item != null && _window != item && _window != null) {
+      _window = null;
+      _configurationRevision++;
+    }
+    if (item == null ||
+        item == _window ||
+        !_foreground ||
+        _disposed ||
+        !identical(item.vault, library.library) ||
+        !item.vault.isPrimaryProfile) {
+      return;
+    }
+    final work = library.workById(item.id);
+    if (work == null ||
+        work.summary.isHhh ||
+        work.summary.sourceId == FundusDatabase.localSourceId ||
+        !const {
+          'series',
+          'anime',
+          'podcast',
+          'audiobook',
+        }.contains(work.mediaType?.id) ||
+        settings.guestSource(
+          item.vault.manifest.libraryId,
+          work.summary.sourceId,
+        )) {
+      return;
+    }
+    try {
+      if (!settings.offlinePolicy.enabled ||
+          settings.offlinePolicy.playAhead == 0) {
+        return;
+      }
+    } on FormatException {
+      return;
+    }
+    _settle = Timer(settleTime, () {
+      if (_disposed ||
+          !_foreground ||
+          _playing != item ||
+          !identical(item.vault, library.library) ||
+          library.workById(item.id)?.summary.isHhh != false) {
+        return;
+      }
+      _window = item;
+      _configurationRevision++;
+      _attempted.remove(item.id);
+      if (settings.offlinePolicy.removeConsumed) {
+        onWindowReady?.call(item.id, item.file);
+      }
+      if (scheduleAutomatically) unawaited(run(force: true));
+    });
+  }
+
+  String? _active(FundusLibrary vault, OfflinePolicy policy) {
+    final window = _window;
+    if (window == null ||
+        !identical(window.vault, vault) ||
+        policy.playAhead == 0 ||
+        library.workById(window.id)?.summary.isHhh != false) {
+      return null;
+    }
+    return window.id;
+  }
+
+  bool get _hasTargets =>
+      rules.isNotEmpty ||
+      (library.library != null &&
+          _active(library.library!, settings.offlinePolicy) != null);
   bool _foreground = true;
   bool _disposed = false;
   bool _running = false;
+  bool _again = false;
   Timer? _pending;
   Timer? _timer;
   String? failure;
@@ -53,6 +144,7 @@ class OfflineController extends ChangeNotifier {
       _configurationSignature = '';
     }
     _configurationRevision++;
+    _armWindow();
     _changed();
   }
 
@@ -86,10 +178,12 @@ class OfflineController extends ChangeNotifier {
   void setForeground(bool value) {
     _foreground = value;
     if (!value) {
+      _settle?.cancel();
       _pending?.cancel();
       _timer?.cancel();
       _timer = null;
     } else {
+      _armWindow();
       _changed();
     }
   }
@@ -98,7 +192,7 @@ class OfflineController extends ChangeNotifier {
     if (_disposed || !_foreground || !scheduleAutomatically) return;
     _pending?.cancel();
     try {
-      if (!settings.offlinePolicy.enabled || rules.isEmpty) {
+      if (!settings.offlinePolicy.enabled || !_hasTargets) {
         _timer?.cancel();
         _timer = null;
         return;
@@ -119,7 +213,12 @@ class OfflineController extends ChangeNotifier {
     final vault = library.library;
     if (vault == null) throw StateError('Keine Bibliothek geöffnet.');
     final policy = policyOverride ?? settings.offlinePolicy;
-    final counts = await _selectedCounts(vault, rulesOverride ?? rules);
+    final active = _active(vault, policy);
+    final playbackFile = _window?.file;
+    final counts = <String, int>{
+      ?active: policy.playAhead,
+      ...await _selectedCounts(vault, rulesOverride ?? rules),
+    };
     final visible = {for (final work in library.works) work.id: work};
     final queued = downloads.queuedFileIds;
     final here = <String>{};
@@ -168,9 +267,10 @@ class OfflineController extends ChangeNotifier {
               else
                 track,
           ],
-          startFileId: progress?.fileId,
-          startFileFinished: progress?.finished ?? false,
-          nextFiles: entry.value,
+          startFileId: entry.key == active ? playbackFile : progress?.fileId,
+          startFileFinished:
+              entry.key == active || (progress?.finished ?? false),
+          nextFiles: entry.key == active ? policy.playAhead : entry.value,
         ),
       );
     }
@@ -278,7 +378,10 @@ class OfflineController extends ChangeNotifier {
       return;
     }
     final revision = _configurationRevision;
+    final policy = settings.offlinePolicy;
+    final active = _active(vault, policy);
     final counts = await _selectedCounts(vault, selection ?? rules);
+    if (active != null) counts[active] = policy.playAhead;
     final receipts = settings.offlineCheckpointReceipts;
     final sources = {
       for (final source in vault.listSources()) source.id: source,
@@ -293,7 +396,11 @@ class OfflineController extends ChangeNotifier {
                   !settings.offlinePolicy.removeConsumed))) {
         return;
       }
-      if (inUseWorkIds?.call().contains(entry.key) ?? false) continue;
+      final rolling = entry.key == active;
+      bool occupied() =>
+          (inUseWorkIds?.call().contains(entry.key) ?? false) &&
+          !(rolling && _playing != null && _playing == _window);
+      if (occupied()) continue;
       final work = library.workById(entry.key);
       final progress = vault.loadProgress(entry.key);
       final source = sources[work?.summary.sourceId];
@@ -320,13 +427,30 @@ class OfflineController extends ChangeNotifier {
           )
           .firstOrNull;
       if (receipt == null) continue;
+      final tracks = vault.playbackTracks(entry.key);
+      final owner = DownloadController.copyOwner(vault, entry.key);
+      final currentIndex = tracks.indexWhere(
+        (f) => f.fileId == progress.fileId,
+      );
+      if (rolling && progress.fileId != _window?.file) continue;
+      // Preserve current and previous even when paused, finished, or seeking
+      // backwards. Never remove new or future items in a rolling window.
+      final earlier = policy.playAhead == 0
+          ? null
+          : tracks
+                .take(currentIndex > 1 ? currentIndex - 1 : 0)
+                .map((t) => t.fileId)
+                .toSet();
       final candidates = OfflineCleanup.candidates(
         checkpointConfirmed: true,
-        tracks: vault.playbackTracks(entry.key),
+        tracks: tracks,
         finishedFileIds: vault.finishedFiles(entry.key),
         offlineFileIds: {
           for (final file in vault.contentFiles(entry.key))
-            if (file.offlinePath != null) file.fileId,
+            if (file.offlinePath != null &&
+                settings.automaticCopy(owner, file.fileId) &&
+                (earlier == null || earlier.contains(file.fileId)))
+              file.fileId,
         },
         currentFileId: progress.fileId,
         currentFileFinished: progress.finished,
@@ -362,7 +486,8 @@ class OfflineController extends ChangeNotifier {
                     peer.baseUrl == source!.baseUrl &&
                     peer.certificateFingerprint == receipt.peerCertificatePin,
               ) ||
-              (inUseWorkIds?.call().contains(entry.key) ?? false)) {
+              !settings.automaticCopy(owner, fileId) ||
+              occupied()) {
             return false;
           }
           final current = vault.loadProgress(entry.key);
@@ -390,7 +515,7 @@ class OfflineController extends ChangeNotifier {
         return false;
       }
       final policy = settings.offlinePolicy;
-      if (!policy.enabled || rules.isEmpty) return false;
+      if (!policy.enabled || !_hasTargets) return false;
       if (DateTime.now().difference(checked) >= const Duration(seconds: 1)) {
         checked = DateTime.now();
         final current = await _conditions();
@@ -403,10 +528,15 @@ class OfflineController extends ChangeNotifier {
   }
 
   Future<void> run({bool force = false}) async {
-    if (_running || _disposed || !_foreground) return;
+    if (_disposed || !_foreground) return;
+    if (_running) {
+      _again = true;
+      return;
+    }
     _running = true;
+    final revision = _configurationRevision;
     try {
-      if (!settings.offlinePolicy.enabled || rules.isEmpty) {
+      if (!settings.offlinePolicy.enabled || !_hasTargets) {
         _timer?.cancel();
         _timer = null;
         return;
@@ -420,6 +550,9 @@ class OfflineController extends ChangeNotifier {
       final vault = library.library;
       if (vault != null) await _cleanup(vault);
       final plan = await preview();
+      if (_disposed || !_foreground || revision != _configurationRevision) {
+        return;
+      }
       lastPlan = plan;
       failure = null;
       if (vault == null || !identical(library.library, vault)) return;
@@ -428,6 +561,12 @@ class OfflineController extends ChangeNotifier {
         byWork.putIfAbsent(file.workId, () => {}).add(file.track.fileId);
       }
       for (final entry in byWork.entries) {
+        if (_disposed ||
+            !_foreground ||
+            revision != _configurationRevision ||
+            !identical(library.library, vault)) {
+          return;
+        }
         final attempted = _attempted[entry.key];
         if (!force &&
             attempted != null &&
@@ -448,12 +587,17 @@ class OfflineController extends ChangeNotifier {
     } finally {
       _running = false;
       if (!_disposed) notifyListeners();
+      if (_again && !_disposed && _foreground) {
+        _again = false;
+        unawaited(run());
+      }
     }
   }
 
   @override
   void dispose() {
     _disposed = true;
+    _settle?.cancel();
     _pending?.cancel();
     _timer?.cancel();
     settings.removeListener(_settingsChanged);
