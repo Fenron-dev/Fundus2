@@ -121,6 +121,34 @@ class DownloadController extends ChangeNotifier {
   }
 
   final LibraryController library;
+  (int, int) Function()? downloadHours;
+  Timer? _wake;
+  static bool withinHours(int hour, int start, int end) =>
+      start == end ||
+      (start < end ? hour >= start && hour < end : hour >= start || hour < end);
+  bool _allowed(DownloadJob job) {
+    final (start, end) = downloadHours?.call() ?? (0, 0);
+    return job.bytesTotal < 100 * 1024 * 1024 ||
+        withinHours(DateTime.now().hour, start, end);
+  }
+
+  void reschedule() {
+    _wake?.cancel();
+    if (!_disposed) unawaited(_drain());
+  }
+
+  void _wakeAtStart() {
+    _wake?.cancel();
+    final now = DateTime.now();
+    final hour = downloadHours?.call().$1 ?? 0;
+    final start = DateTime(
+      now.year,
+      now.month,
+      now.day + (now.hour >= hour ? 1 : 0),
+      hour,
+    );
+    _wake = Timer(start.difference(now), reschedule);
+  }
 
   /// Where copies are kept: one folder per peer library, beside the app's own
   /// state rather than in the media folders — nothing else should mistake
@@ -211,6 +239,7 @@ class DownloadController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _wake?.cancel();
     library.removeListener(_libraryChanged);
     super.dispose();
   }
@@ -485,11 +514,15 @@ class DownloadController extends ChangeNotifier {
     if (_running) return;
     _running = true;
     try {
-      while (true) {
-        final next = _jobs.values
-            .where((job) => job.state == DownloadState.queued)
-            .firstOrNull;
-        if (next == null) return;
+      while (!_disposed) {
+        final pending = _jobs.values.where(
+          (job) => job.state == DownloadState.queued,
+        );
+        final next = pending.where(_allowed).firstOrNull;
+        if (next == null) {
+          if (pending.isNotEmpty) _wakeAtStart();
+          return;
+        }
         final generation = _generations[next.workId];
         try {
           await _fetch(next);
@@ -505,7 +538,7 @@ class DownloadController extends ChangeNotifier {
       }
     } finally {
       _running = false;
-      notifyListeners();
+      if (!_disposed) notifyListeners();
     }
   }
 
@@ -534,6 +567,7 @@ class DownloadController extends ChangeNotifier {
         _jobs.containsKey(job.workId);
     Future<bool> permitted() async =>
         current() &&
+        _allowed(job) &&
         library.workById(job.workId) != null &&
         (await _transferGuards[job.workId]?.call() ?? true);
     final proxy = _proxyFor(job.workId);
@@ -551,7 +585,7 @@ class DownloadController extends ChangeNotifier {
     final room = Directory(
       p.join((await storageRoot()).path, 'offline', proxy.libraryId),
     );
-    final cache = PeerFileCache(proxy: proxy, directory: room);
+    final cache = PeerFileCache(proxy: proxy, directory: room, download: true);
     var done = 0;
     var bytesDone = 0;
 
@@ -561,7 +595,10 @@ class DownloadController extends ChangeNotifier {
       if (!current()) return;
       if (wanted != null && !wanted.contains(file.fileId)) continue;
       if (file.availability == 'offline_copy' && file.offlinePath != null) {
-        final present = await File(file.offlinePath!).exists();
+        final copy = await FileStat.stat(file.offlinePath!);
+        final present =
+            copy.type == FileSystemEntityType.file &&
+            (file.sizeBytes <= 0 || file.sizeBytes == copy.size);
         if (!current()) return;
         if (present) {
           done++;
@@ -643,7 +680,7 @@ class DownloadController extends ChangeNotifier {
           job.workId,
           (current) => current.copyWith(
             state: error is TransferPaused
-                ? DownloadState.paused
+                ? (_allowed(job) ? DownloadState.paused : DownloadState.queued)
                 : DownloadState.failed,
             done: done,
             failure: 'Abgebrochen bei „${file.filename}": $error',

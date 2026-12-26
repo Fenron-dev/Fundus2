@@ -35,6 +35,57 @@ LibraryPlaybackTrack track(String id, int seconds) => LibraryPlaybackTrack(
 
 void main() {
   test(
+    'weekly starts interrupt rotation, use local time and replace missing media',
+    () {
+      final channel = Programme(GroupKind.channel)
+        ..weekly = {1: 'b', 2: 'c'}
+        ..startHour = 20
+        ..startMinute = 15
+        ..fallbackShelf = 'extra'
+        ..spreadRepeats = true;
+      final copy = Programme.fromJson(channel.toJson());
+      final clock = DateTime(2026, 12, 28, 20, 15);
+      expect(clock.weekday, DateTime.monday);
+      final schedule = ChannelGuide(
+        copy,
+        {
+          'a': [track('1', 3500)],
+          'b': [track('2', 3200)],
+          'c': [],
+        },
+        fallback: {
+          'd': [track('3', 1700)],
+        },
+      );
+      expect(copy.nextStart(clock.subtract(Duration(minutes: 1))), clock);
+      expect(schedule.guide(clock).first.workId, 'b');
+      expect(
+        schedule.guide(clock.add(Duration(seconds: 20))).first.offset,
+        Duration(seconds: 20),
+      );
+      expect(schedule.guide(clock.add(Duration(days: 1))).first.workId, 'd');
+      final deleted = ChannelGuide(
+        copy,
+        {
+          'a': [track('1', 3500)],
+        },
+        fallback: {
+          'd': [track('3', 1700)],
+        },
+      );
+      expect(deleted.guide(clock).first.workId, 'd');
+      expect(
+        schedule
+            .guide(clock.subtract(Duration(seconds: 1)), count: 2)
+            .last
+            .start,
+        clock,
+      );
+      expect(copy.fallbackShelf, 'extra');
+      expect(copy.spreadRepeats, isTrue);
+    },
+  );
+  test(
     'shelves combine saved queries and favourites, worlds restore three orders',
     () {
       final works = [

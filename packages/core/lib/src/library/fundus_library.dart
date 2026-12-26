@@ -56,6 +56,7 @@ import '../video/video_duration.dart';
 
 part 'vault_backup.dart';
 part 'library_inspection.dart';
+part 'content_index.dart';
 
 enum LibraryIndexPhase { scanning, importing, completed, cancelled }
 
@@ -116,6 +117,7 @@ final class FundusLibrary {
        _database = database;
 
   String get profileId => _database.profileId;
+  String get profileKey => '${manifest.libraryId}:$profileId';
   bool get isPrimaryProfile => profileId == 'default';
 
   File get _profilesFile => File(p.join(root.path, '_fundus', 'profiles.json'));
@@ -1446,6 +1448,23 @@ final class FundusLibrary {
   }
 
   /// Restore into a new folder. The worker also validates the SQLite snapshot.
+  /// Opens a disposable restore without registering a library or starting a plan.
+  static Future<
+    ({
+      int works,
+      int files,
+      int notes,
+      int bookmarks,
+      int positions,
+      int sidecars,
+      int? missingMedia,
+      int compared,
+      int different,
+    })
+  >
+  probeBackup(File archive, {String? password, Directory? compareWith}) =>
+      Isolate.run(() => _probeBackup(archive, password, compareWith));
+
   static Future<Directory> restoreBackup(
     File backup,
     Directory parent, {
@@ -1498,6 +1517,9 @@ final class FundusLibrary {
 
   Future<Map<String, int>> profileVotes() =>
       inspect((reader) => reader._database.votesByWork());
+
+  Future<Map<String, ({String? position, String? marks})>> syncSignatures() =>
+      inspect((reader) => reader._database.syncSignatures());
 
   Future<Map<String, String>> syncDigests() {
     final path = _databaseFile(root).path;
@@ -2243,6 +2265,7 @@ final class FundusLibrary {
     String deviceName = '',
     String? operationId,
     bool checkpoint = false,
+    int? expectedRevision,
   }) => saveMediaProgress(
     workId: workId,
     fileId: fileId,
@@ -2257,6 +2280,7 @@ final class FundusLibrary {
     deviceName: deviceName,
     operationId: operationId ?? FundusId.generate(),
     checkpoint: checkpoint,
+    expectedRevision: expectedRevision,
   );
 
   LibraryPlaybackProgress saveMediaProgress({
@@ -2269,6 +2293,7 @@ final class FundusLibrary {
     String? operationId,
     DateTime? updatedAt,
     bool checkpoint = false,
+    int? expectedRevision,
   }) {
     final result = _database.saveMediaProgress(
       workId: workId,
@@ -2280,6 +2305,7 @@ final class FundusLibrary {
       operationId: operationId ?? FundusId.generate(),
       updatedAt: updatedAt,
       checkpoint: checkpoint,
+      expectedRevision: expectedRevision,
     );
     // Normal playback updates stay in the database. A checkpoint is the
     // deliberate boundary (close/stop/sync) at which the portable vault
@@ -2647,10 +2673,28 @@ final class FundusLibrary {
     int limit = 500,
   }) => _database.progressChangedSince(since, limit: limit);
 
+  String personalHead({required bool protected}) =>
+      _database.personalHead(protected: protected);
+
+  List<({int cursor, String workId})> annotationPage(
+    int after, {
+    int limit = 26,
+    bool? includeProtected,
+  }) => _database.annotationPage(
+    after,
+    limit: limit,
+    includeProtected: includeProtected,
+  );
+
   List<({int cursor, String workId, DateTime updatedAt})> progressPage(
     int after, {
     int limit = 25,
-  }) => _database.progressPage(after, limit: limit);
+    bool? includeProtected,
+  }) => _database.progressPage(
+    after,
+    limit: limit,
+    includeProtected: includeProtected,
+  );
 
   /// Welche Werke überhaupt etwas haben, das sich abgleichen ließe — ein
   /// Stand, eine Notiz, ein Lesezeichen, ein Schlagwort.
@@ -3357,14 +3401,21 @@ final class FundusLibrary {
 
   Future<WorkAnnotations> addMediaBookmark({
     required String workId,
+    String? id,
+    DateTime? createdAt,
     required String fileId,
     required MediaPosition position,
     String? label,
     String? note,
   }) async {
     _ensureWritable();
+    if (id != null && (!FundusId.isSafe(id) || !_database.canInsertMark(id))) {
+      throw StateError('Die Marke wurde bereits geändert.');
+    }
     _database.addMediaBookmark(
       workId: workId,
+      id: id,
+      createdAt: createdAt,
       fileId: fileId,
       mediaPosition: position,
       label: label,
@@ -3374,6 +3425,51 @@ final class FundusLibrary {
       await _writeAnnotationSidecars(workId);
     }
     return loadAnnotations(workId);
+  }
+
+  List<({String id, String text, DateTime deletedAt})> recoverableMarks(
+    String workId,
+  ) => _database.recoverableMarks(workId);
+  Future<String> recoverMark(String workId, String id) async {
+    _ensureWritable();
+    final restored = _database.recoverMark(workId, id);
+    if (_usesPortableSidecars(workId)) await _writeAnnotationSidecars(workId);
+    return restored;
+  }
+
+  bool canInsertMark(String id) =>
+      FundusId.isSafe(id) && _database.canInsertMark(id);
+
+  Future<bool> resolveMarkConflict(
+    MarkConflict conflict, {
+    required bool keep,
+  }) async {
+    _ensureWritable();
+    if (!FundusId.isSafe(conflict.id) ||
+        !RegExp(r'^[0-9a-f]{64}$').hasMatch(conflict.remoteVersion) ||
+        !_database.resolveMarkConflict(conflict, keep: keep)) {
+      return false;
+    }
+    if (_usesPortableSidecars(conflict.workId)) {
+      await _writeAnnotationSidecars(conflict.workId);
+    }
+    return true;
+  }
+
+  Future<bool> applyMarkDeletion(
+    String workId,
+    String id,
+    String version,
+  ) async {
+    _ensureWritable();
+    if (!FundusId.isSafe(id) || !RegExp(r'^[0-9a-f]{64}$').hasMatch(version)) {
+      return false;
+    }
+    if (!_database.applyMarkDeletion(workId, id, expected: version)) {
+      return false;
+    }
+    if (_usesPortableSidecars(workId)) await _writeAnnotationSidecars(workId);
+    return true;
   }
 
   Future<WorkAnnotations> deleteBookmark(
@@ -3390,6 +3486,8 @@ final class FundusLibrary {
 
   Future<WorkAnnotations> addTextHighlight({
     required String workId,
+    String? id,
+    DateTime? createdAt,
     required String fileId,
     required MediaPosition position,
     required String quote,
@@ -3397,9 +3495,14 @@ final class FundusLibrary {
     String? note,
   }) async {
     _ensureWritable();
+    if (id != null && (!FundusId.isSafe(id) || !_database.canInsertMark(id))) {
+      throw StateError('Die Marke wurde bereits geändert.');
+    }
     if (quote.trim().isEmpty) return loadAnnotations(workId);
     _database.addTextHighlight(
       workId: workId,
+      id: id,
+      createdAt: createdAt,
       fileId: fileId,
       mediaPosition: position,
       quote: quote,
@@ -4923,6 +5026,7 @@ final class FundusLibrary {
           final fileId = tracksByPath[item['file_path']];
           if (fileId == null) continue;
           final id = item['id'];
+          if (id is String && !_database.canInsertMark(id)) continue;
           final label = item['label'];
           final note = item['note'];
           final createdAt = item['created_at'];
@@ -4975,6 +5079,10 @@ final class FundusLibrary {
             track.relativePath: track.fileId,
         };
         for (final item in highlights.whereType<Map>()) {
+          if (item['id'] is String &&
+              !_database.canInsertMark(item['id'] as String)) {
+            continue;
+          }
           final fileId = tracksByPath[item['file_path']];
           final rawPosition = item['position'];
           final quote = item['quote'];
@@ -5151,9 +5259,16 @@ final class FundusLibrary {
     return Directory(path);
   }
 
+  bool _singleFileSource(String sourcePath, Directory target) {
+    final type = FileSystemEntity.typeSync(target.path);
+    return type == FileSystemEntityType.file ||
+        (type == FileSystemEntityType.notFound &&
+            _database.isLocalFilePath(sourcePath));
+  }
+
   Directory _portableWorkDirectory(String sourcePath) {
     final target = _safeWorkDirectory(sourcePath);
-    return FileSystemEntity.isFileSync(target.path) ? target.parent : target;
+    return _singleFileSource(sourcePath, target) ? target.parent : target;
   }
 
   Directory _personalDirectory(String sourcePath) {
@@ -5165,7 +5280,7 @@ final class FundusLibrary {
 
   Directory _workSidecarDirectory(String sourcePath) {
     final target = _safeWorkDirectory(sourcePath);
-    if (!FileSystemEntity.isFileSync(target.path)) {
+    if (!_singleFileSource(sourcePath, target)) {
       return Directory(p.join(target.path, '_fundus'));
     }
     return Directory(

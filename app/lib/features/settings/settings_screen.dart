@@ -21,6 +21,7 @@ import '../../app/fundus_scope.dart';
 import '../../app/offline_conditions.dart';
 import '../../app/pairing_scanner.dart';
 import '../../data/library_controller.dart';
+import '../../data/discovery.dart';
 import '../../data/media_type.dart';
 import '../../data/peer_connection.dart';
 import '../../media/comic_layout.dart';

@@ -6,6 +6,7 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fundus/app/app_settings.dart';
 import 'package:fundus/data/download_controller.dart';
+import 'package:fundus/features/downloads/travel_plan.dart';
 import 'package:fundus/data/offline_controller.dart';
 import 'package:fundus/data/sync_controller.dart';
 import 'package:fundus/data/library_controller.dart';
@@ -102,6 +103,31 @@ void main() {
     );
   }
 
+  test(
+    'travel preview checks the budget, both files and actual cached bytes',
+    () async {
+      final vault = library.library!;
+      final id = theWork().id;
+      final short = (await planTrip(vault, [id], 2, 1024)).single;
+      expect(short.fits, isFalse);
+      expect(short.bytes, 2048);
+      final planned = (await planTrip(vault, [id], 2, 2048)).single;
+      expect(planned.fits, isTrue);
+      expect(planned.missing, hasLength(2));
+      await downloads.download(theWork(), only: planned.missing);
+      await settle();
+      expect((await planTrip(vault, [id], 2, 0)).single.missing, isEmpty);
+      await File(vault.contentFiles(id).first.offlinePath!).writeAsBytes([1]);
+      expect((await planTrip(vault, [id], 2, 0)).single.missing, hasLength(1));
+    },
+  );
+  test('transfer windows include start, exclude end and span midnight', () {
+    expect(DownloadController.withinHours(22, 22, 6), isTrue);
+    expect(DownloadController.withinHours(5, 22, 6), isTrue);
+    expect(DownloadController.withinHours(6, 22, 6), isFalse);
+    expect(DownloadController.withinHours(4, 4, 4), isTrue);
+    expect(DownloadController.withinHours(10, 11, 15), isFalse);
+  });
   Future<OfflineController> smart({
     bool wifi = true,
     int next = 1,

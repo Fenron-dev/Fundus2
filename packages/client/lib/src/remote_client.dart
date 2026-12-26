@@ -85,6 +85,13 @@ final class FundusRemoteClient {
   final Duration timeout;
   final http.Client _http;
   bool? _supportsPublicationManifests;
+  bool accessDenied = false;
+  Map<String, Object?> _checked(http.Response response) {
+    if (response.statusCode == 401 || response.statusCode == 403) {
+      accessDenied = true;
+    }
+    return _decode(response);
+  }
 
   /// Older servers or servers without a configured CPU model return no offer.
   Future<SpeechModelManifest?> speechModel() async {
@@ -281,9 +288,11 @@ final class FundusRemoteClient {
   /// therefore prove nothing and — more to the point — would not tell the
   /// other side that this device is still there. The paired-device list on
   /// the far end is kept alive by requests arriving with the token.
+  String? changeHint;
   Future<bool> ping() async {
     try {
-      final info = await _get('/v1/capabilities');
+      final info = await _get('/v1/capabilities', query: const {'hint': '1'});
+      changeHint = info['change_hint'] as String?;
       final capabilities = info['capabilities'];
       _supportsPublicationManifests =
           capabilities is List &&
@@ -341,39 +350,139 @@ final class FundusRemoteClient {
     ],
   );
 
-  Future<Set<String>> worksWorthSyncing(String libraryId) async {
-    final decoded = await _get('/v1/libraries/$libraryId/sync-index');
+  Map<String, ({String? position, String? marks})>? remoteSignatures;
+  bool supportsBatch = false;
+  Future<Set<String>> worksWorthSyncing(
+    String libraryId, {
+    Map<String, ({String? position, String? marks})>? known,
+  }) async {
+    final digest = known == null ? null : syncIndexDigest(known);
+    remoteSignatures = null;
+    supportsBatch = false;
+    final decoded = await _get(
+      '/v1/libraries/$libraryId/sync-index',
+      query: {'detail': '1', 'known': ?digest},
+    );
+    if (known != null &&
+        decoded['library_id'] == libraryId &&
+        decoded['unchanged'] == digest) {
+      remoteSignatures = known;
+      supportsBatch = decoded['batch'] == true;
+      return known.keys.toSet();
+    }
     final works = decoded['works'];
     if (works is! List || works.any((id) => id is! String)) {
       throw const FundusRemoteException('Unvollständiger Abgleichsindex.');
     }
-    return works.cast<String>().toSet();
+    final ids = works.cast<String>().toSet();
+    if (decoded['signatures'] case final Map signatures) {
+      final values = <String, ({String? position, String? marks})>{};
+      for (final id in ids) {
+        final row = signatures[id];
+        if (row is! List ||
+            row.length != 2 ||
+            (row.first == null && row.last == null)) {
+          throw const FundusRemoteException(
+            'Unvollständige Versionsinformationen.',
+          );
+        }
+        values[id] = (
+          position: row.first as String?,
+          marks: row.last as String?,
+        );
+      }
+      remoteSignatures = values;
+      supportsBatch = decoded['batch'] == true;
+    }
+    return ids;
   }
 
   /// Legacy peers ignore the revision parameter and return a timestamp list.
-  Future<({int? next, List<({String workId, DateTime updatedAt})> changes})>
-  progressPage(String libraryId, int after) async {
+  Future<
+    ({
+      int? next,
+      int? nextMarks,
+      List<String> marks,
+      Map<String, RemoteAnnotations> annotations,
+      String? epoch,
+      bool more,
+      List<({String workId, DateTime updatedAt, RemoteProgress? progress})>
+      changes,
+    })
+  >
+  progressPage(
+    String libraryId,
+    int after, {
+    String? epoch,
+    int afterMarks = 0,
+  }) async {
     final response = await _get(
       '/v1/libraries/$libraryId/progress',
-      query: {'after_revision': '$after'},
+      query: {
+        'after_revision': '$after',
+        'after_marks': '$afterMarks',
+        'inline': '1',
+        'epoch': ?epoch,
+      },
     );
     final rows = response['changed'];
     final next = response['next_revision'];
-    if (rows is! List || (next != null && (next is! int || next < after))) {
+    final current = response['epoch'] as String?;
+    final raw = response['changed_marks'] ?? const [];
+    final marks = response['next_marks'];
+    if (raw is! List ||
+        raw.length > 25 ||
+        raw.any((id) => id is! String || !FundusId.isSafe(id)) ||
+        (marks != null &&
+            (marks is! int ||
+                marks < 0 ||
+                (current == epoch && marks < afterMarks)))) {
+      throw const FundusRemoteException('Ungültige Seite mit Anmerkungen.');
+    }
+    if (rows is! List ||
+        (next != null &&
+            (next is! int || next < 0 || (current == epoch && next < after)))) {
       throw const FundusRemoteException('Ungültige Fortschrittsseite.');
     }
-    final changes = <({String workId, DateTime updatedAt})>[];
+    final changes =
+        <({String workId, DateTime updatedAt, RemoteProgress? progress})>[];
     for (final row in rows) {
-      if (row is! Map || row['work_id'] is! String) {
+      if (row is! Map ||
+          row['work_id'] is! String ||
+          !FundusId.isSafe(row['work_id'] as String)) {
         throw const FundusRemoteException('Ungültiger Fortschritt.');
       }
       final date = DateTime.tryParse('${row['updated_at']}');
-      if (date == null) {
-        throw const FundusRemoteException('Ungültiger Zeitpunkt.');
+      final value = row['progress'];
+      final progress = value is Map
+          ? RemoteProgress.fromJson(Map<String, Object?>.from(value))
+          : null;
+      if (date == null ||
+          (progress != null && progress.workId != row['work_id'])) {
+        throw const FundusRemoteException(
+          'Ungültige Zuordnung des Fortschritts.',
+        );
       }
-      changes.add((workId: row['work_id'] as String, updatedAt: date.toUtc()));
+      changes.add((
+        workId: row['work_id'] as String,
+        updatedAt: date.toUtc(),
+        progress: progress,
+      ));
     }
-    return (next: next as int?, changes: changes);
+    return (
+      next: next as int?,
+      nextMarks: marks as int?,
+      marks: raw.cast<String>(),
+      annotations: {
+        if (response['annotations'] case final Map values)
+          for (final id in raw.cast<String>())
+            if (values[id] case final Map item)
+              id: RemoteAnnotations.fromJson(Map<String, Object?>.from(item)),
+      },
+      epoch: current,
+      more: response['more'] == true,
+      changes: changes,
+    );
   }
 
   /// Welche Werke drüben seit [since] einen neuen Stand haben.
@@ -437,6 +546,70 @@ final class FundusRemoteClient {
     return result;
   }
 
+  Future<Map<String, RemoteProgress>> sendNewProgress(
+    String libraryId,
+    List<LibraryPlaybackProgress> rows,
+    String deviceId,
+    String deviceName,
+  ) async {
+    final items = [
+      for (final row in rows)
+        {
+          'work_id': row.workId,
+          'file_id': row.fileId,
+          'position': row.position.toJson(),
+          'device_id': deviceId,
+          'device_name': deviceName,
+          'updated_at': row.updatedAt.millisecondsSinceEpoch,
+          'operation_id': row.operationId ?? FundusId.generate(),
+          'finished': row.finished,
+          'checkpoint': row.checkpoint,
+          'expected_revision': 0,
+        },
+    ];
+    if (utf8.encode(jsonEncode(items)).length > 250 * 1024) {
+      if (rows.length == 1) return {};
+      final mid = rows.length ~/ 2;
+      return {
+        ...await sendNewProgress(
+          libraryId,
+          rows.sublist(0, mid),
+          deviceId,
+          deviceName,
+        ),
+        ...await sendNewProgress(
+          libraryId,
+          rows.sublist(mid),
+          deviceId,
+          deviceName,
+        ),
+      };
+    }
+    final response = await _post(
+      '/v1/libraries/$libraryId/progress',
+      body: {'items': items},
+    );
+    final results = response['results'];
+    if (results is! Map) {
+      throw const FundusRemoteException('Empfangsbestätigung fehlt.');
+    }
+    final accepted = <String, RemoteProgress>{};
+    for (final row in rows) {
+      final receipt = results[row.workId];
+      if (receipt is Map &&
+          receipt['status'] == 200 &&
+          receipt['result'] is Map) {
+        final saved = RemoteProgress.fromJson(
+          Map<String, Object?>.from(receipt['result'] as Map),
+        );
+        if (saved.workId == row.workId && saved.revision > 0) {
+          accepted[row.workId] = saved;
+        }
+      }
+    }
+    return accepted;
+  }
+
   Future<RemoteProgress?> saveProgress({
     required String libraryId,
     required String workId,
@@ -480,10 +653,30 @@ final class FundusRemoteClient {
     return RemoteAnnotations.fromJson(decoded);
   }
 
+  Future<void> removeMark(
+    String libraryId,
+    String workId,
+    String id,
+    String version,
+  ) async {
+    final result = await _post(
+      '/v1/libraries/$libraryId/annotations/$workId/removed',
+      body: {'id': id, 'version': version},
+    );
+    if (result['removed'] != id || result['version'] != version) {
+      throw const FundusRemoteException(
+        'Löschung nicht bestätigt.',
+        statusCode: 409,
+      );
+    }
+  }
+
   Future<void> saveBookmark({
     required String libraryId,
     required String workId,
     required String fileId,
+    String? id,
+    DateTime? createdAt,
     required MediaPosition position,
     String? label,
     String? note,
@@ -491,6 +684,8 @@ final class FundusRemoteClient {
     '/v1/libraries/$libraryId/annotations/$workId/bookmarks',
     body: {
       'file_id': fileId,
+      'mark_id': ?id,
+      'created_at': ?createdAt?.toUtc().toIso8601String(),
       'position': position.toJson(),
       'label': ?label,
       'note': ?note,
@@ -501,6 +696,8 @@ final class FundusRemoteClient {
     required String libraryId,
     required String workId,
     required String fileId,
+    String? id,
+    DateTime? createdAt,
     required MediaPosition position,
     required String quote,
     String color = '#FFF176',
@@ -509,6 +706,8 @@ final class FundusRemoteClient {
     '/v1/libraries/$libraryId/annotations/$workId/highlights',
     body: {
       'file_id': fileId,
+      'mark_id': ?id,
+      'created_at': ?createdAt?.toUtc().toIso8601String(),
       'position': position.toJson(),
       'quote': quote,
       'color': color,
@@ -544,29 +743,56 @@ final class FundusRemoteClient {
     String? fileId,
     required int value,
     DateTime? updatedAt,
-  }) => _put(
-    '/v1/libraries/$libraryId/annotations/$workId/rating',
-    body: {
-      'file_id': ?fileId,
-      'value': value,
-      'updated_at': ?updatedAt?.toUtc().toIso8601String(),
-    },
-  );
+  }) async {
+    final response = await _put(
+      '/v1/libraries/$libraryId/annotations/$workId/rating',
+      body: {
+        'file_id': ?fileId,
+        'value': value,
+        'updated_at': ?updatedAt?.toUtc().toIso8601String(),
+      },
+    );
+    _confirmRating(response, fileId, value, updatedAt);
+  }
 
   Future<void> deleteRating({
     required String libraryId,
     required String workId,
     String? fileId,
     DateTime? updatedAt,
-  }) => _delete(
-    Uri(
-      path: '/v1/libraries/$libraryId/annotations/$workId/rating',
-      queryParameters: <String, String>{
-        'file_id': ?fileId,
-        'updated_at': ?updatedAt?.toUtc().toIso8601String(),
-      },
-    ).toString(),
-  );
+  }) async {
+    final response = await _delete(
+      Uri(
+        path: '/v1/libraries/$libraryId/annotations/$workId/rating',
+        queryParameters: <String, String>{
+          'file_id': ?fileId,
+          'updated_at': ?updatedAt?.toUtc().toIso8601String(),
+        },
+      ).toString(),
+    );
+    _confirmRating(response, fileId, 0, updatedAt);
+  }
+
+  void _confirmRating(
+    Map<String, Object?> response,
+    String? fileId,
+    int value,
+    DateTime? stamp,
+  ) {
+    final actual = RemoteAnnotations.fromJson(
+      response,
+    ).ratings.where((rating) => rating.fileId == fileId).firstOrNull;
+    if (actual == null ||
+        actual.value != value ||
+        (stamp != null &&
+            actual.updatedAt?.millisecondsSinceEpoch !=
+                stamp.millisecondsSinceEpoch)) {
+      throw const FundusRemoteException(
+        'Bewertung hat sich auf dem anderen Gerät geändert.',
+        statusCode: 409,
+      );
+    }
+  }
 
   /// Die Listen der anderen Seite.
   ///
@@ -678,26 +904,58 @@ final class FundusRemoteClient {
   Future<List<RemoteWorkRecord>> catalogue(
     String libraryId, {
     Iterable<String>? ids,
+    Map<String, String>? receivedHashes,
   }) async {
-    final records = <RemoteWorkRecord>[];
-    String? cursor;
-    do {
-      final query = ids != null
-          ? '?ids=${ids.join(',')}'
-          : '?cursor=${cursor ?? '0'}';
-      final decoded = await _get('/v1/libraries/$libraryId/catalogue$query');
-      final entries = decoded['works'];
-      if (entries is! List) return records;
-      records.addAll([
-        for (final entry in entries)
-          if (entry is Map) _recordFrom(Map<String, Object?>.from(entry)),
-      ]);
-      final next = decoded['next_cursor'];
-      cursor = next is String && next.isNotEmpty && next != cursor
-          ? next
-          : null;
-    } while (ids == null && cursor != null);
-    return records;
+    // Derive markers from exactly the records installed, even on legacy peers.
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final records = <RemoteWorkRecord>[];
+      final hashes = <String, String>{};
+      final seen = <String>{};
+      String? cursor;
+      String? snapshot;
+      bool changed = false;
+      do {
+        final query = ids != null
+            ? '?ids=${ids.join(',')}'
+            : '?cursor=${cursor ?? '0'}';
+        final decoded = await _get('/v1/libraries/$libraryId/catalogue$query');
+        final revision = decoded['snapshot'];
+        if (cursor != null && revision != snapshot) {
+          changed = true;
+          break;
+        }
+        snapshot = revision as String?;
+        final entries = decoded['works'];
+        if (entries is! List) {
+          throw const FundusRemoteException('Katalog ist unvollständig.');
+        }
+        for (final row in entries) {
+          if (row is! Map) {
+            throw const FundusRemoteException('Ungültiger Katalogeintrag.');
+          }
+          final record = _recordFrom(Map<String, Object?>.from(row));
+          if (hashes.containsKey(record.id)) {
+            throw const FundusRemoteException('Doppelter Katalogeintrag.');
+          }
+          records.add(record);
+          hashes[record.id] = sha256
+              .convert(utf8.encode(jsonEncode(row)))
+              .toString()
+              .substring(0, 16);
+        }
+        final next = decoded['next_cursor'];
+        cursor = next is String && next.isNotEmpty ? next : null;
+        if (cursor != null && !seen.add(cursor)) {
+          throw const FundusRemoteException('Ungültige Katalogseite.');
+        }
+      } while (ids == null && cursor != null);
+      if (changed) continue;
+      receivedHashes?.addAll(hashes);
+      return records;
+    }
+    throw const FundusRemoteException(
+      'Katalog hat sich während der Übertragung geändert.',
+    );
   }
 
   static RemoteWorkRecord _recordFrom(Map<String, Object?> value) {
@@ -855,10 +1113,23 @@ final class FundusRemoteClient {
   ///
   /// Thirty-odd bytes per work rather than the record itself, which is what
   /// makes asking „what changed?" cheap enough to ask every time.
-  Future<Map<String, String>> catalogueIndex(String libraryId) async {
-    final decoded = await _get('/v1/libraries/$libraryId/catalogue/index');
+  Future<Map<String, String>> catalogueIndex(
+    String libraryId, {
+    Map<String, String>? preview,
+  }) async {
+    final decoded = await _get(
+      '/v1/libraries/$libraryId/catalogue/index',
+      query: preview == null ? const {} : const {'preview': '1'},
+    );
     final works = decoded['works'];
     if (works is! List) return const {};
+    if (preview != null) {
+      for (final entry in works) {
+        if (entry is Map && entry['id'] is String && entry['title'] is String) {
+          preview[entry['id'] as String] = entry['title'] as String;
+        }
+      }
+    }
     return {
       for (final entry in works)
         if (entry is Map && entry['id'] is String)
@@ -940,7 +1211,7 @@ final class FundusRemoteClient {
         await Future<void>.delayed(Duration(milliseconds: 250 * (attempt + 1)));
         continue;
       }
-      return _decode(response);
+      return _checked(response);
     }
     throw const FundusRemoteException('Die Gegenstelle antwortet nicht.');
   }
@@ -1001,7 +1272,7 @@ final class FundusRemoteClient {
     } on Object catch (error) {
       throw _unreachable(error);
     }
-    return _decode(response);
+    return _checked(response);
   }
 
   Future<Map<String, Object?>> _post(
@@ -1020,7 +1291,7 @@ final class FundusRemoteClient {
     } on Object catch (error) {
       throw _unreachable(error);
     }
-    return _decode(response);
+    return _checked(response);
   }
 
   Future<Map<String, Object?>> _delete(String path) async {
@@ -1032,7 +1303,7 @@ final class FundusRemoteClient {
     } on Object catch (error) {
       throw _unreachable(error);
     }
-    return _decode(response);
+    return _checked(response);
   }
 
   Map<String, String> get _headers => {'authorization': 'Bearer $token'};
@@ -1090,6 +1361,10 @@ final class FundusRemoteClient {
           'entkoppelt.',
     'library_not_found' => 'Diese Bibliothek gibt es dort nicht mehr.',
     'work_not_found' => 'Dieses Werk gibt es dort nicht mehr.',
+    'progress_changed' =>
+      'Auf der Gegenstelle wurde inzwischen ein anderer Stand gespeichert. Beide Stände bleiben erhalten.',
+    'mark_changed' =>
+      'Eine Marke wurde gleichzeitig bearbeitet. Bitte erneut vergleichen.',
     _ => 'Die Gegenstelle hat mit $status geantwortet.',
   };
 
@@ -1157,6 +1432,8 @@ final class RemoteAnnotations {
     this.notes = const [],
     this.supportsNoteIds = false,
     this.supportsDeletions = false,
+    this.deletedMarks = const {},
+    this.supportsMarkIds = false,
   });
 
   factory RemoteAnnotations.fromJson(Map<String, Object?> value) {
@@ -1177,6 +1454,10 @@ final class RemoteAnnotations {
         for (final entry in listOf('highlights')) RemoteMark.fromJson(entry),
       ],
       supportsNoteIds: value['note_ids'] == true,
+      supportsMarkIds: value['deleted_marks'] is Map,
+      deletedMarks: Map<String, String>.from(
+        value['deleted_marks'] as Map? ?? const {},
+      ),
       supportsDeletions: value.containsKey('rating_deletions'),
       notes: [
         for (final entry in listOf('notes'))
@@ -1203,6 +1484,8 @@ final class RemoteAnnotations {
   final List<RemoteRating> ratings;
   final List<LibraryNote> notes;
   final bool supportsNoteIds;
+  final bool supportsMarkIds;
+  final Map<String, String> deletedMarks;
   final bool supportsDeletions;
 }
 
@@ -1267,10 +1550,14 @@ final class RemoteMark {
   /// Ids are handed out locally, so the same bookmark made on two devices has
   /// two ids. What it *is* — this spot in this file, with this text — is the
   /// only thing both sides agree on.
-  String get fingerprint {
-    final at = position.numericValue?.toStringAsFixed(3) ?? position.key ?? '';
-    return '${fileId ?? ''}|${position.elementId ?? ''}|$at|${quote ?? ''}';
-  }
+  String get fingerprint => markVersion(
+    position,
+    fileId,
+    label: label,
+    note: note,
+    quote: quote,
+    color: color,
+  );
 }
 
 /// One page of a comic, as the other side lists it.

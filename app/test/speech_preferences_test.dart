@@ -4,6 +4,42 @@ import 'package:fundus/media/speech_profile.dart';
 
 void main() {
   test(
+    'work pronunciations override series entries without affecting other series',
+    () async {
+      final settings = AppSettings.inMemory();
+      addTearDown(settings.dispose);
+      await settings.setSpeechPronunciations('series', {
+        'Fern': 'Färn',
+        'Ryo': 'Rio',
+      });
+      await settings.setSpeechPronunciations('work1', {'Ryo': 'Rijo'});
+      expect(
+        settings.effectiveSpeechPronunciations(
+          'work1',
+          null,
+          seriesKey: 'series',
+        ),
+        {'Fern': 'Färn', 'Ryo': 'Rijo'},
+      );
+      expect(
+        settings.effectiveSpeechPronunciations(
+          'work2',
+          null,
+          seriesKey: 'series',
+        )['Ryo'],
+        'Rio',
+      );
+      expect(
+        settings.effectiveSpeechPronunciations(
+          'work2',
+          null,
+          seriesKey: 'other',
+        ),
+        isEmpty,
+      );
+    },
+  );
+  test(
     'multiple profiles reuse paths and dictionaries merge below per-work overrides',
     () async {
       const english = SpeechProfile(

@@ -30,6 +30,8 @@ import 'download_choice_sheet.dart';
 import 'metadata_dialog.dart';
 import 'metadata_editor.dart';
 import 'metadata_history_dialog.dart';
+import 'personal_history.dart';
+import 'edition_compare.dart';
 
 /// One work detail screen for every media type.
 ///
@@ -768,6 +770,8 @@ class _Actions extends StatelessWidget {
             OfflineSettingsButton(workId: work.id),
           _PlayOnPeerButton(work: work),
           _LocationButton(work: work),
+          PersonalHistoryButton(workId: work.id),
+          EditionButton(work),
           _MetadataButtons(work: work),
         ],
       );
@@ -791,6 +795,8 @@ class _Actions extends StatelessWidget {
             _PlayOnPeerButton(work: work),
             _LocationButton(work: work),
             _MoreDetailsButton(work: work),
+            PersonalHistoryButton(workId: work.id),
+            EditionButton(work),
             _MetadataButtons(work: work),
           ],
         ),

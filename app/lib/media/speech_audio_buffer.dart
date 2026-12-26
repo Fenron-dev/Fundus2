@@ -25,6 +25,7 @@ final class SpeechAudioBuffer {
 
   Uri get uri =>
       Uri.parse('http://127.0.0.1:${_server.port}/$_token/speech.pcm');
+  SpeechTextSegment? get currentSentence => _markers.firstOrNull?.segment;
   int get bufferedSegments => _markers.length;
   bool get isFinished => _finished;
 

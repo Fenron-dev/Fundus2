@@ -405,7 +405,16 @@ void main() {
     // Ein Werk hat einen Stand, also wird genau eines abgeglichen — nicht
     // jedes Werk der Bibliothek.
     expect(requests.where((entry) => entry == 'GET progress'), hasLength(1));
+    expect(requests.where((entry) => entry == 'GET annotations'), isEmpty);
+    await theirs.saveWorkNote(workId, 'Eine neue Notiz');
+    requests.clear();
+    await sync.syncWith(settings.peers.single);
     expect(requests.where((entry) => entry == 'GET annotations'), hasLength(1));
+    expect(requests.where((entry) => entry == 'GET progress'), isEmpty);
+    expect(
+      library.library!.loadAnnotations(workId).notes.single.markdown,
+      'Eine neue Notiz',
+    );
     expect(
       library.library!.loadProgress(workId)!.position.numericValue,
       closeTo(9 * 60, 1),

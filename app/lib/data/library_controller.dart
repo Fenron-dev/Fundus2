@@ -546,6 +546,7 @@ class LibraryController extends ChangeNotifier {
   /// Reads the whole catalogue again. For after a scan, and little else.
   void refresh() {
     if (_library == null) return;
+    _catalogueVersion++;
     _reload();
     notifyListeners();
   }
@@ -557,6 +558,7 @@ class LibraryController extends ChangeNotifier {
   /// twelve thousand works, which on a vault over a network share is several
   /// seconds of database pages between pressing play and anything happening.
   void refreshWork(String workId) {
+    _editsDuringRead?.add(workId);
     final library = _library;
     if (library == null) return;
     final index = _byId[workId] ?? -1;
@@ -652,6 +654,7 @@ class LibraryController extends ChangeNotifier {
   }
 
   int _catalogueVersion = 0;
+  Set<String>? _editsDuringRead;
   Map<String, LibraryWorkSummary> _raw = {};
   Set<String> _publicTags = {};
 
@@ -666,13 +669,35 @@ class LibraryController extends ChangeNotifier {
     final vault = _library;
     if (vault == null) return;
     final version = ++_catalogueVersion;
-    final data = await vault.catalogueSnapshot();
-    if (_disposed ||
-        !identical(vault, _library) ||
-        version != _catalogueVersion) {
-      return;
+    final changes = _editsDuringRead = <String>{};
+    try {
+      final data = await vault.catalogueSnapshot();
+      if (_disposed ||
+          !identical(vault, _library) ||
+          version != _catalogueVersion) {
+        return;
+      }
+      if (changes.isEmpty) {
+        _install(data.works, data.publicTags, data.sources);
+      } else {
+        final updated = {for (final row in data.works) row.id: row};
+        for (final id in changes) {
+          final current = vault.workSummary(id);
+          if (current == null) {
+            updated.remove(id);
+          } else {
+            updated[id] = current;
+          }
+        }
+        _install(
+          updated.values.toList(),
+          vault.listTags().toSet(),
+          data.sources,
+        );
+      }
+    } finally {
+      if (identical(_editsDuringRead, changes)) _editsDuringRead = null;
     }
-    _install(data.works, data.publicTags, data.sources);
   }
 
   Future<void> refreshAsync() async {

@@ -36,6 +36,7 @@ final class PeerConnection {
   final String name;
   final String baseUrl;
   final String token;
+  bool get isGuest => token.startsWith('guest.');
 
   /// The certificate this peer is allowed to answer with. A Fundus on the
   /// home network signs its own, so this — taken from the pairing code — is

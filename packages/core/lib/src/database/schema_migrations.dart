@@ -46,6 +46,48 @@ extension _SchemaMigrations on FundusDatabase {
     if (_database.userVersion == 26 && !readOnly) _migrateToVersion27();
     if (_database.userVersion == 27 && !readOnly) _migrateToVersion28();
     if (_database.userVersion == 28 && !readOnly) _migrateToVersion29();
+    if (_database.userVersion == 29 && !readOnly) _migrateToVersion30();
+  }
+
+  void _migrateToVersion30() {
+    transaction(() {
+      _database.execute('''CREATE TABLE IF NOT EXISTS deleted_marks(
+        work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL, mark_id TEXT NOT NULL, version TEXT NOT NULL,
+        deleted_at INTEGER NOT NULL, snapshot TEXT,
+        PRIMARY KEY(work_id,user_id,mark_id))''');
+      // Coalesce updates per work without reusing a revision after removal.
+      _database.execute('''CREATE TABLE IF NOT EXISTS annotation_changes(
+        revision INTEGER PRIMARY KEY AUTOINCREMENT, work_id TEXT NOT NULL,
+        user_id TEXT NOT NULL, UNIQUE(work_id,user_id))''');
+      _database.execute(
+        'CREATE INDEX IF NOT EXISTS annotation_changes_profile ON annotation_changes(user_id,revision)',
+      );
+      for (final table in [
+        'bookmarks',
+        'notes',
+        'ratings',
+        'rating_deletions',
+        'deleted_marks',
+      ]) {
+        if (!tableExists(table)) continue;
+        _database.execute(
+          '''INSERT OR IGNORE INTO annotation_changes(work_id,user_id)
+          SELECT DISTINCT work_id,user_id FROM $table WHERE work_id IS NOT NULL''',
+        );
+        for (final action in ['INSERT', 'UPDATE', 'DELETE']) {
+          final row = action == 'DELETE' ? 'OLD' : 'NEW';
+          _database.execute(
+            '''CREATE TRIGGER IF NOT EXISTS track_${table}_$action
+            AFTER $action ON $table WHEN $row.work_id IS NOT NULL BEGIN
+            INSERT INTO annotation_changes(work_id,user_id) VALUES($row.work_id,$row.user_id)
+            ON CONFLICT(work_id,user_id) DO UPDATE SET revision=excluded.revision;
+            END''',
+          );
+        }
+      }
+      _database.userVersion = 30;
+    });
   }
 
   void _migrateToVersion29() {

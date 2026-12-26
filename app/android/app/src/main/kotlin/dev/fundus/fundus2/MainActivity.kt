@@ -36,6 +36,7 @@ import io.flutter.plugin.common.MethodChannel
  * kept verbatim under legacy/android/MainActivity.kt.reference.
  */
 class MainActivity : AudioServiceFragmentActivity() {
+    private var exportRequest: Pair<java.io.File, MethodChannel.Result>? = null
     private var treeResult: MethodChannel.Result? = null
     private var pendingStorageResult: MethodChannel.Result? = null
 
@@ -46,6 +47,26 @@ class MainActivity : AudioServiceFragmentActivity() {
             STORAGE_CHANNEL,
         ).setMethodCallHandler { call, result ->
             when (call.method) {
+                "exportBackup" -> {
+                    val file = call.argument<String>("path")?.let { java.io.File(it) }
+                    if (exportRequest != null || file == null || !file.isFile ||
+                        !file.canonicalPath.startsWith(cacheDir.canonicalPath + java.io.File.separator) ||
+                        file.parentFile?.name?.startsWith("fundus-export-") != true ||
+                        !file.name.endsWith(".zip")) {
+                        result.error("export", "Sicherung nicht verfügbar.", null)
+                    } else {
+                        exportRequest = file to result
+                        try {
+                            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT)
+                                .addCategory(Intent.CATEGORY_OPENABLE)
+                                .setType("application/zip")
+                                .putExtra(Intent.EXTRA_TITLE, file.name), REQUEST_EXPORT)
+                        } catch (_: Exception) {
+                            exportRequest = null
+                            result.error("picker", "Dateiauswahl nicht verfügbar.", null)
+                        }
+                    }
+                }
                 "importTree" -> {
                     if (treeResult != null) {
                         result.error("busy", "Import läuft bereits.", null)
@@ -190,6 +211,29 @@ class MainActivity : AudioServiceFragmentActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_EXPORT) {
+            val (file, result) = exportRequest ?: return
+            val uri = data?.data
+            if (resultCode != RESULT_OK || uri == null) {
+                exportRequest = null
+                result.success(false)
+                return
+            }
+            Thread {
+                val ok = try {
+                    require(uri.scheme == "content")
+                    val output = requireNotNull(contentResolver.openOutputStream(uri, "wt"))
+                    val bytes = output.use { sink -> file.inputStream().use { it.copyTo(sink) } }
+                    bytes == file.length()
+                } catch (_: Exception) { false }
+                runOnUiThread {
+                    exportRequest = null
+                    if (ok) result.success(true)
+                    else result.error("export", "Sicherung nicht vollständig geschrieben.", null)
+                }
+            }.start()
+            return
+        }
         if (requestCode == REQUEST_TREE) {
             val result = treeResult ?: return
             val uri = data?.data
@@ -228,6 +272,7 @@ class MainActivity : AudioServiceFragmentActivity() {
     companion object {
         private const val STORAGE_CHANNEL = "dev.fundus/android_storage_access"
         private const val DEVICE_CHANNEL = "dev.fundus/device"
+        private const val REQUEST_EXPORT = 7304
         private const val REQUEST_TREE = 7303
         private const val REQUEST_MANAGE_STORAGE = 7301
         private const val REQUEST_LEGACY_STORAGE = 7302

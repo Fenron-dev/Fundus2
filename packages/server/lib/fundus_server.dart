@@ -47,6 +47,8 @@ final class SharedFundusLibrary {
   final Map<String, String> _catalogueHashes = {};
   DateTime? _readAt;
   int? _revision;
+  String _snapshot = FundusId.generate();
+  final String _session = FundusId.generate();
   Set<String> _publicTags = const {};
   bool _failed = false;
   bool _probeUsable = true;
@@ -99,6 +101,7 @@ final class SharedFundusLibrary {
     _catalogueHashes.clear();
     _readAt = DateTime.now();
     _revision = revision;
+    _snapshot = FundusId.generate();
   }
 
   List<LibraryPlaybackTrack> tracksFor(String workId) {
@@ -182,6 +185,32 @@ final class FundusLibraryRegistry {
 
 /// Local counters for authenticated requests. Never retain URLs, tokens or titles.
 final class ServerActivity {
+  ServerActivity({this.deviceLimit});
+  final int Function(String id)? deviceLimit;
+  final _clock = Stopwatch()..start();
+  final _slots = <String, int>{};
+  final _bytes = <String, int>{};
+  int bytesFor(String id) => _bytes[id] ?? 0;
+  int _players = 0;
+  // Reserve byte time synchronously so concurrent requests share one budget.
+  Future<void> _pace(String? device, int bytes, bool download) async {
+    final cap = device == null ? 0 : deviceLimit?.call(device) ?? 0;
+    final now = _clock.elapsedMicroseconds;
+    int delay = 0;
+    if (cap > 0 && device != null) {
+      final end =
+          (_slots[device] ?? 0).clamp(now, 1 << 62) +
+          (bytes * 1000000 / (cap * 1048576)).ceil();
+      _slots[device] = end;
+      delay = end - now;
+    }
+    if (download && _players > 0) {
+      final background = (bytes * 1000000 / 1048576).ceil();
+      if (delay < background) delay = background;
+    }
+    if (delay > 0) await Future<void>.delayed(Duration(microseconds: delay));
+  }
+
   int activeTransfers = 0, bytesServed = 0, errors = 0, requests = 0;
   DateTime? lastSyncRequest;
   final Map<String, DateTime> _seen = {};
@@ -211,18 +240,29 @@ final class ServerActivity {
         !{'content', 'comic_pages'}.contains(resource)) {
       return response;
     }
+    final download = request.headers['x-fundus-transfer'] == 'download';
     Stream<List<int>> count() async* {
       activeTransfers++;
+      if (!download) _players++;
       if (device != null) {
         _streaming.update(device, (n) => n + 1, ifAbsent: () => 1);
       }
       try {
         await for (final bytes in response.read()) {
+          await _pace(device, bytes.length, download);
+          if (device != null) {
+            _bytes.update(
+              device,
+              (n) => n + bytes.length,
+              ifAbsent: () => bytes.length,
+            );
+          }
           bytesServed += bytes.length;
           yield bytes;
         }
       } finally {
         activeTransfers--;
+        if (!download) _players--;
         if (device != null) {
           _streaming.update(device, (n) => n - 1);
           _seen[device] = DateTime.now();
@@ -341,10 +381,15 @@ final class FundusServerHandler {
       ..put('/v1/libraries/<libraryId>/playback-session', _savePlaybackSession)
       ..get('/v1/libraries/<libraryId>/sync-index', _syncIndex)
       ..get('/v1/libraries/<libraryId>/progress', _progressChanges)
+      ..post('/v1/libraries/<libraryId>/progress', _progressBatch)
       ..get('/v1/libraries/<libraryId>/progress/<workId>', _progress)
       ..put('/v1/libraries/<libraryId>/progress/<workId>', _saveProgress)
       ..get('/v1/libraries/<libraryId>/annotations/<workId>', _annotations)
       ..post('/v1/libraries/<libraryId>/annotations/<workId>/notes', _saveNote)
+      ..post(
+        '/v1/libraries/<libraryId>/annotations/<workId>/removed',
+        _removeMark,
+      )
       ..put('/v1/libraries/<libraryId>/annotations/<workId>/tags', _saveTags)
       ..put(
         '/v1/libraries/<libraryId>/annotations/<workId>/rating',
@@ -584,6 +629,22 @@ final class FundusServerHandler {
   }
 
   Response _capabilities(Request request) => _json({
+    if (request.url.queryParameters['hint'] == '1')
+      'change_hint': sha256
+          .convert(
+            utf8.encode(
+              jsonEncode([
+                for (final e in registry.libraries)
+                  if (e.isUsable && _canAccessLibrary(request, e.id))
+                    [
+                      e._session,
+                      _canViewAdult(request),
+                      e.library.personalHead(protected: _canViewAdult(request)),
+                    ],
+              ]),
+            ),
+          )
+          .toString(),
     'server_id': serverId,
     'server_name': serverName,
     'api_version': 1,
@@ -787,6 +848,7 @@ final class FundusServerHandler {
         return _json({
           'library_id': libraryId,
           'works': rows,
+          'snapshot': '${entry._snapshot}:$includeProtected',
           if (next < visible.length) 'next_cursor': '$next',
         });
       }
@@ -825,7 +887,12 @@ final class FundusServerHandler {
             entry._catalogueHashes[key] ??
             _hashOf(_catalogueEntry(entry, work, includeProtected));
         hashes[key] = hash;
-        rows.add({'id': work.id, 'hash': hash});
+        rows.add({
+          'id': work.id,
+          'hash': hash,
+          if (request.url.queryParameters['preview'] == '1' && !work.isHhh)
+            'title': work.title,
+        });
         if (++processed % 32 == 0) {
           await Future<void>.delayed(Duration.zero);
         }
@@ -1494,9 +1561,42 @@ final class FundusServerHandler {
   /// hat nichts zu vergleichen. Es trotzdem einzeln zu erfragen sind bei
   /// zehntausend Werken zehntausend Anfragen, deren Antwort feststeht — daran
   /// ist der erste Abgleich nach dem Koppeln erstickt.
-  Response _syncIndex(Request request, String libraryId) {
+  Future<Response> _syncIndex(Request request, String libraryId) async {
     final entry = registry.lookup(libraryId);
     if (entry == null) return _notFound('library_not_found');
+    if (request.url.queryParameters['detail'] == '1') {
+      final all = await entry.library.syncSignatures();
+      final visible = {
+        for (final w in entry.works)
+          if (_canViewWork(request, w)) w.id,
+      };
+      final known = request.url.queryParameters['known'];
+      if (known != null &&
+          known ==
+              syncIndexDigest({
+                for (final e in all.entries)
+                  if (visible.contains(e.key)) e.key: e.value,
+              })) {
+        return _json({
+          'library_id': libraryId,
+          'unchanged': known,
+          'batch': true,
+        });
+      }
+      return _json({
+        'library_id': libraryId,
+        'batch': true,
+        'works': [
+          for (final id in all.keys)
+            if (visible.contains(id)) id,
+        ],
+        'signatures': {
+          for (final item in all.entries)
+            if (visible.contains(item.key))
+              item.key: [item.value.position, item.value.marks],
+        },
+      });
+    }
     return _json({
       'library_id': libraryId,
       'works': [
@@ -1519,19 +1619,81 @@ final class FundusServerHandler {
     if (cursor != null) {
       final after = int.tryParse(cursor);
       if (after == null || after < 0) return _badRequest('invalid_cursor');
-      final rows = entry.library.progressPage(after);
+      final inline = request.url.queryParameters['inline'] == '1';
+      final epoch = '${entry._session}:${_canViewAdult(request)}';
+      final start = inline && request.url.queryParameters['epoch'] != epoch
+          ? 0
+          : after;
+      final rawMarks = request.url.queryParameters['after_marks'];
+      final markCursor = int.tryParse(rawMarks ?? '0');
+      if (markCursor == null || markCursor < 0) {
+        return _badRequest('invalid_marks_cursor');
+      }
+      var marks = request.url.queryParameters['epoch'] == epoch
+          ? markCursor
+          : 0;
+      final edits = rawMarks == null
+          ? <({int cursor, String workId})>[]
+          : entry.library.annotationPage(
+              marks,
+              includeProtected: _canViewAdult(request),
+            );
+      final changedMarks = <String>[];
+      final inlineMarks = <String, Object?>{};
+      int payload = 0;
+      for (final row in edits.take(25)) {
+        if (_canViewWorkId(request, entry, row.workId)) {
+          changedMarks.add(row.workId);
+          if (inline && payload < 256 * 1024) {
+            final values = _annotationsJson(
+              request,
+              entry,
+              entry.library.loadAnnotations(row.workId),
+            );
+            payload += utf8.encode(jsonEncode(values)).length;
+            if (payload <= 256 * 1024) inlineMarks[row.workId] = values;
+          }
+        }
+        marks = row.cursor;
+      }
+      final rows = entry.library.progressPage(
+        start,
+        limit: 26,
+        includeProtected: _canViewAdult(request),
+      );
+      final changes = <Map<String, Object?>>[];
+      int bytes = 0, next = start;
+      for (final row in rows.take(25)) {
+        if (_canViewWorkId(request, entry, row.workId)) {
+          final current = inline
+              ? entry.library.loadProgress(row.workId)
+              : null;
+          final value = <String, Object?>{
+            'work_id': row.workId,
+            'updated_at': row.updatedAt.toUtc().toIso8601String(),
+            'cursor': row.cursor,
+            if (current != null) 'progress': _progressJson(current),
+          };
+          bytes += utf8.encode(jsonEncode(value)).length;
+          if (bytes > 512 * 1024) {
+            if (changes.isNotEmpty) break;
+            // Keep the cursor moving. The client can fetch this one separately.
+            value.remove('progress');
+          }
+          changes.add(value);
+        }
+        next = row.cursor;
+      }
       return _json({
         'library_id': libraryId,
-        'next_revision': rows.isEmpty ? after : rows.last.cursor,
-        'changed': [
-          for (final row in rows)
-            if (_canViewWorkId(request, entry, row.workId))
-              {
-                'work_id': row.workId,
-                'updated_at': row.updatedAt.toUtc().toIso8601String(),
-                'cursor': row.cursor,
-              },
-        ],
+        'epoch': epoch,
+        'next_revision': next,
+        'changed': changes,
+        if (rawMarks != null) 'next_marks': marks,
+        if (rawMarks != null) 'changed_marks': changedMarks,
+        if (inlineMarks.isNotEmpty) 'annotations': inlineMarks,
+        'more':
+            (rows.isNotEmpty && rows.last.cursor != next) || edits.length > 25,
       });
     }
     final raw = request.url.queryParameters['since'];
@@ -1720,6 +1882,27 @@ final class FundusServerHandler {
     return _json(_annotationsJson(request, entry, annotations));
   }
 
+  Future<Response> _removeMark(
+    Request request,
+    String libraryId,
+    String workId,
+  ) async {
+    final entry = registry.lookup(libraryId);
+    if (entry == null || !_canViewWorkId(request, entry, workId)) {
+      return _notFound('work_not_found');
+    }
+    if (entry.library.isReadOnly) {
+      return _json({'error': 'library_read_only'}, statusCode: 403);
+    }
+    final data = await _readJson(request);
+    final id = data?['id'], version = data?['version'];
+    if (id is! String || version is! String) return _badRequest('invalid_mark');
+    if (!await entry.library.applyMarkDeletion(workId, id, version)) {
+      return _json({'error': 'mark_changed'}, statusCode: 409);
+    }
+    return _json({'removed': id, 'version': version});
+  }
+
   Future<Response> _saveBookmark(
     Request request,
     String libraryId,
@@ -1750,7 +1933,13 @@ final class FundusServerHandler {
     } on Object {
       return _badRequest('invalid_bookmark');
     }
+    final id = decoded?['mark_id'];
+    if (id != null && (id is! String || !entry.library.canInsertMark(id))) {
+      return _json({'error': 'mark_changed'}, statusCode: 409);
+    }
     final annotations = await entry.library.addMediaBookmark(
+      id: id as String?,
+      createdAt: _annotationDate(decoded?['created_at']),
       workId: workId,
       fileId: fileId,
       position: position,
@@ -1791,7 +1980,13 @@ final class FundusServerHandler {
     } on Object {
       return _badRequest('invalid_highlight');
     }
+    final id = decoded?['mark_id'];
+    if (id != null && (id is! String || !entry.library.canInsertMark(id))) {
+      return _json({'error': 'mark_changed'}, statusCode: 409);
+    }
     final annotations = await entry.library.addTextHighlight(
+      id: id as String?,
+      createdAt: _annotationDate(decoded?['created_at']),
       workId: workId,
       fileId: fileId,
       position: position,
@@ -1855,6 +2050,7 @@ final class FundusServerHandler {
     SharedFundusLibrary entry,
     WorkAnnotations annotations,
   ) => {
+    'deleted_marks': annotations.deletedMarks,
     'tags': [
       for (final tag in annotations.tags)
         if (_canViewAdult(request) || entry.publicTags.contains(tag)) tag,
@@ -1977,10 +2173,46 @@ final class FundusServerHandler {
     return _json({'profile': profile});
   }
 
+  Future<Response> _progressBatch(Request request, String libraryId) async {
+    final body = await _readJson(request);
+    final items = body?['items'];
+    if (items is! List || items.isEmpty || items.length > 25) {
+      return _badRequest('invalid_batch');
+    }
+    final results = <String, Object?>{};
+    final ids = <String>{};
+    for (final item in items) {
+      if (item is! Map<String, dynamic> ||
+          item['work_id'] is! String ||
+          item['expected_revision'] is! int ||
+          (item['expected_revision'] as int) < 0 ||
+          !ids.add(item['work_id'] as String)) {
+        return _badRequest('invalid_batch_item');
+      }
+    }
+    for (final item in items.cast<Map<String, dynamic>>()) {
+      final id = item['work_id'] as String;
+      final response = await _writeProgress(request, libraryId, id, item);
+      results[id] = {
+        'status': response.statusCode,
+        'result': jsonDecode(await response.readAsString()),
+      };
+    }
+    return _json({'results': results});
+  }
+
   Future<Response> _saveProgress(
     Request request,
     String libraryId,
     String workId,
+  ) async =>
+      _writeProgress(request, libraryId, workId, await _readJson(request));
+
+  Future<Response> _writeProgress(
+    Request request,
+    String libraryId,
+    String workId,
+    Map<String, dynamic>? decoded,
   ) async {
     final entry = registry.lookup(libraryId);
     if (entry == null) return _notFound('library_not_found');
@@ -1990,14 +2222,12 @@ final class FundusServerHandler {
     if (entry.library.isReadOnly) {
       return _json({'error': 'library_read_only'}, statusCode: 403);
     }
-    final decoded = await _readJson(request);
     if (decoded == null) {
       return _badRequest('invalid_progress');
     }
     final expected = decoded['expected_revision'];
-    if (expected != null &&
-        (entry.library.loadProgress(workId)?.revision ?? 0) != expected) {
-      return _json({'error': 'progress_changed'}, statusCode: 409);
+    if (expected != null && (expected is! int || expected < 0)) {
+      return _badRequest('invalid_revision');
     }
     final fileId = decoded['file_id'];
     final seconds = decoded['position_seconds'];
@@ -2042,53 +2272,60 @@ final class FundusServerHandler {
       updatedAt = null;
     }
     final LibraryPlaybackProgress progress;
-    if (encodedPosition is Map) {
-      final MediaPosition mediaPosition;
-      try {
-        mediaPosition = MediaPosition.fromJson(
-          Map<String, Object?>.from(encodedPosition),
+    try {
+      if (encodedPosition is Map) {
+        final MediaPosition mediaPosition;
+        try {
+          mediaPosition = MediaPosition.fromJson(
+            Map<String, Object?>.from(encodedPosition),
+          );
+        } on Object {
+          return _badRequest('invalid_progress_position');
+        }
+        final numeric = mediaPosition.numericValue;
+        final total = mediaPosition.total;
+        if ((numeric != null && (!numeric.isFinite || numeric < 0)) ||
+            (total != null &&
+                (!total.isFinite ||
+                    total < 0 ||
+                    (numeric != null && total < numeric)))) {
+          return _badRequest('invalid_progress_position');
+        }
+        progress = entry.library.saveMediaProgress(
+          workId: workId,
+          fileId: fileId,
+          position: mediaPosition,
+          finished: decoded['finished'] == true,
+          deviceId: deviceId,
+          deviceName: deviceName,
+          operationId: operationId,
+          expectedRevision: expected as int?,
+          updatedAt: updatedAt,
+          checkpoint: checkpoint,
         );
-      } on Object {
-        return _badRequest('invalid_progress_position');
+      } else {
+        final total = decoded['duration_seconds'];
+        if (total != null &&
+            (total is! num || !total.isFinite || total < seconds)) {
+          return _badRequest('invalid_duration');
+        }
+        progress = entry.library.saveProgress(
+          workId: workId,
+          fileId: fileId,
+          position: Duration(milliseconds: ((seconds as num) * 1000).round()),
+          duration: total is num
+              ? Duration(milliseconds: (total * 1000).round())
+              : null,
+          finished: decoded['finished'] == true,
+          deviceId: deviceId,
+          deviceName: deviceName,
+          operationId: operationId,
+          expectedRevision: expected as int?,
+          checkpoint: checkpoint,
+        );
       }
-      final numeric = mediaPosition.numericValue;
-      final total = mediaPosition.total;
-      if ((numeric != null && (!numeric.isFinite || numeric < 0)) ||
-          (total != null &&
-              (!total.isFinite ||
-                  total < 0 ||
-                  (numeric != null && total < numeric)))) {
-        return _badRequest('invalid_progress_position');
-      }
-      progress = entry.library.saveMediaProgress(
-        workId: workId,
-        fileId: fileId,
-        position: mediaPosition,
-        finished: decoded['finished'] == true,
-        deviceId: deviceId,
-        deviceName: deviceName,
-        operationId: operationId,
-        updatedAt: updatedAt,
-        checkpoint: checkpoint,
-      );
-    } else {
-      final total = decoded['duration_seconds'];
-      if (total != null &&
-          (total is! num || !total.isFinite || total < seconds)) {
-        return _badRequest('invalid_duration');
-      }
-      progress = entry.library.saveProgress(
-        workId: workId,
-        fileId: fileId,
-        position: Duration(milliseconds: ((seconds as num) * 1000).round()),
-        duration: total is num
-            ? Duration(milliseconds: (total * 1000).round())
-            : null,
-        finished: decoded['finished'] == true,
-        deviceId: deviceId,
-        deviceName: deviceName,
-        operationId: operationId,
-      );
+    } on ProgressChanged {
+      return _json({'error': 'progress_changed'}, statusCode: 409);
     }
     final confirmCheckpoint = decoded['confirm_checkpoint'] == true;
     if (confirmCheckpoint) {
@@ -2243,6 +2480,24 @@ final class FundusServerHandler {
         if (!directToken && deviceId == null) {
           return _json({'error': 'unauthorized'}, statusCode: 401);
         }
+        final guest = pairingAuthority?.guestFor(deviceId);
+        if (bearer?.startsWith('guest.') == true && guest == null) {
+          return _json({'error': 'unauthorized'}, statusCode: 401);
+        }
+        if (guest != null) {
+          return _guestRequest(
+            request.change(
+              context: {
+                ...request.context,
+                'fundus_device_id': deviceId,
+                'fundus_guest': guest,
+                'fundus_adult_explicit': false,
+              },
+            ),
+            deviceId!,
+            guest,
+          );
+        }
         final authenticated = request.change(
           context: {
             ...request.context,
@@ -2265,6 +2520,118 @@ final class FundusServerHandler {
     };
   }
 
+  // Closed route set. A future owner API cannot accidentally become public.
+  Future<Response> _guestRequest(
+    Request request,
+    String deviceId,
+    GuestGrant guest,
+  ) async {
+    bool valid() => identical(pairingAuthority?.guestFor(deviceId), guest);
+    Response denied() => _json({'error': 'guest_read_only'}, statusCode: 403);
+    Future<Response> serve(Request r) async {
+      final path = r.url.pathSegments;
+      if (r.method != 'GET' && r.method != 'HEAD') return denied();
+      if (r.url.path == 'v1/capabilities') {
+        return _json({
+          'server_id': serverId,
+          'api_version': 1,
+          'guest': true,
+          'capabilities': ['range_streaming', 'comic_pages', 'cover'],
+        });
+      }
+      final entry = registry.lookup(guest.libraryId);
+      if (entry == null || !entry.isUsable) {
+        return _notFound('library_not_found');
+      }
+      final id = entry.id;
+      final visible = entry.works.where((w) => _canViewWork(r, w));
+      if (r.url.path == 'v1/libraries') {
+        return _json({
+          'libraries': [
+            {
+              'id': id,
+              'name': 'Gastauswahl',
+              'read_only': true,
+              'work_count': visible.length,
+            },
+          ],
+        });
+      }
+      if (path.length < 4 ||
+          path[0] != 'v1' ||
+          path[1] != 'libraries' ||
+          path[2] != id) {
+        return denied();
+      }
+      if (path[3] == 'catalogue' &&
+          (path.length == 4 || (path.length == 5 && path.last == 'index'))) {
+        final ids = _idsParameter(r);
+        final works = visible
+            .where((w) => ids == null || ids.contains(w.id))
+            .toList();
+        final index = path.length == 5;
+        final start = (int.tryParse(r.url.queryParameters['cursor'] ?? '') ?? 0)
+            .clamp(0, works.length);
+        final rows = <Map<String, Object?>>[];
+        for (final work in works.skip(start).take(index ? works.length : 100)) {
+          final clean = <String, Object?>{
+            'id': work.id,
+            'kind': work.kind,
+            'title': work.title,
+            'authors': work.authors.isEmpty ? [work.author] : work.authors,
+            'series': work.series,
+            'series_sequence': work.seriesSequence,
+            'language': work.language,
+            'has_cover': work.coverPath != null,
+            'files': [
+              for (final track in entry._tracksForCurrentSnapshot(work.id))
+                _trackJson(track),
+            ],
+          };
+          rows.add(index ? {'id': work.id, 'hash': _hashOf(clean)} : clean);
+        }
+        return _json({
+          'library_id': id,
+          'works': rows,
+          'snapshot': entry._snapshot,
+          if (start + rows.length < works.length)
+            'next_cursor': '${start + rows.length}',
+        });
+      }
+      if (path.length == 6 && path[3] == 'works' && path.last == 'cover') {
+        return _cover(r, id, path[4]);
+      }
+      if (path.length >= 6 && path[3] == 'files') {
+        if (path.length == 6 && path[5] == 'content') {
+          return _content(r, id, path[4]);
+        }
+        if (path.length >= 7 && path[5] == 'comic' && path[6] == 'pages') {
+          if (path.length == 7) return _comicPages(r, id, path[4]);
+          if (path.length == 8) return _comicPage(r, id, path[4], path.last);
+        }
+      }
+      return denied();
+    }
+
+    try {
+      final response = await (activity?.observe(serve) ?? serve)(request);
+      if (!valid()) return denied();
+      Stream<List<int>> limited() async* {
+        await for (final part in response.read()) {
+          if (!valid()) return;
+          yield part;
+        }
+      }
+
+      return response.change(
+        body: limited(),
+        headers: {'cache-control': 'private, no-store'},
+      );
+    } on Object {
+      return _notFound('resource_unavailable');
+    }
+  }
+
   static String? _libraryIdIn(List<String> segments) {
     final index = segments.indexOf('libraries');
     if (index < 0 || index + 1 >= segments.length) return null;
@@ -2284,7 +2651,11 @@ final class FundusServerHandler {
       request.context['fundus_adult_explicit'] == true;
 
   bool _canViewWork(Request request, LibraryWorkSummary work) =>
-      !work.isHhh || _canViewAdult(request);
+      (request.context['fundus_guest'] == null ||
+          (request.context['fundus_guest'] as GuestGrant).workIds.contains(
+            work.id,
+          )) &&
+      (!work.isHhh || _canViewAdult(request));
 
   bool _canViewWorkId(
     Request request,

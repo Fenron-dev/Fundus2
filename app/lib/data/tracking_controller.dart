@@ -32,18 +32,34 @@ final class TrackingController extends ChangeNotifier {
 
   static const services = ['anilist', 'mal', 'trakt'];
   static const _maximumAttempts = 8;
-  static const _maximumOutbox = 200;
+  String? get _scope => library.library?.profileKey;
+  String? _problemScope;
+  int _accountGeneration = 0;
+  bool get requiresReconnection =>
+      services.any(settings.trackingCredentials.containsKey);
+  Map<String, Object?>? _credentials(String service) =>
+      _scope == null ? null : settings.trackingCredentials['$_scope:$service'];
+  List<String> get failed => [
+    if (_scope case final scope?)
+      for (final item in _outbox(scope))
+        if (((settings.trackingState(scope)['attempts'] as Map?)?[item.key]
+                        as int? ??
+                    0) >=
+                _maximumAttempts &&
+            library.library?.workSummary(item.workId)?.isHhh == false)
+          '${_label(item.service)} · ${library.workById(item.workId)?.title ?? "Werk"}',
+  ];
 
   Timer? _timer;
   bool _running = false;
   bool _disposed = false;
   String? _lastProblem;
 
-  String? get lastProblem => _lastProblem;
+  String? get lastProblem => _scope == _problemScope ? _lastProblem : null;
   bool get isRunning => _running;
 
   bool isConnected(String service) {
-    final credentials = settings.trackingCredentials[service];
+    final credentials = _credentials(service);
     return switch (service) {
       'anilist' => credentials?['token'] is String,
       'mal' => credentials?['access_token'] is String,
@@ -52,44 +68,73 @@ final class TrackingController extends ChangeNotifier {
     };
   }
 
-  int get pending => _outbox().length;
+  int get pending => _scope == null ? 0 : _outbox(_scope!).length;
 
   void start() {
-    _timer ??= Timer.periodic(interval, (_) => unawaited(reconcile()));
+    _timer ??= Timer.periodic(
+      interval,
+      (_) => unawaited(reconcile(automatic: true)),
+    );
   }
 
   /// Stores a service's login and starts counting from now.
   Future<void> connect(String service, Map<String, Object?> credentials) async {
-    await settings.setTrackingCredentials(service, credentials);
-    final state = {...settings.trackingState};
+    final scope = _scope;
+    if (scope == null) throw StateError('Bitte zuerst eine Bibliothek öffnen.');
+    _accountGeneration++;
+    await settings.setTrackingCredentials('$scope:$service', credentials);
+    if (settings.trackingCredentials.containsKey(service)) {
+      await settings.setTrackingCredentials(service, null);
+    }
+    final state = {...settings.trackingState(scope)};
+    state['outbox'] = [
+      for (final item in _outbox(scope))
+        if (item.service != service) item.toJson(),
+    ];
+    for (final key in ['reported', 'attempts']) {
+      state[key] = Map<String, Object?>.from(state[key] as Map? ?? const {})
+        ..removeWhere((k, _) => k.startsWith('$service:'));
+    }
     final since = Map<String, Object?>.from(state['since'] as Map? ?? const {});
     since[service] = DateTime.now().millisecondsSinceEpoch;
     state['since'] = since;
-    await settings.setTrackingState(state);
+    await settings.setTrackingState(scope, state);
     _notify();
   }
 
   Future<void> disconnect(String service) async {
-    await settings.setTrackingCredentials(service, null);
-    final state = {...settings.trackingState};
+    final scope = _scope;
+    if (scope == null) return;
+    _accountGeneration++;
+    await settings.setTrackingCredentials('$scope:$service', null);
+    final state = {...settings.trackingState(scope)};
     state['outbox'] = [
-      for (final entry in _outbox())
+      for (final entry in _outbox(scope))
         if (entry.service != service) entry.toJson(),
     ];
-    await settings.setTrackingState(state);
+    await settings.setTrackingState(scope, state);
     _notify();
   }
 
-  List<TrackingUpdate> _outbox() => [
-    if (settings.trackingState['outbox'] case final List list)
+  List<TrackingUpdate> _outbox(String scope) => [
+    if (settings.trackingState(scope)['outbox'] case final List list)
       for (final entry in list) ?TrackingUpdate.fromJson(entry),
   ];
 
   ProgressTracker? _tracker(String service, http.Client client) {
-    final credentials = settings.trackingCredentials[service];
+    final credentials = _credentials(service);
     if (credentials == null || !isConnected(service)) return null;
-    Future<void> save(Map<String, Object?> tokens) =>
-        settings.setTrackingCredentials(service, {...credentials, ...tokens});
+    final scope = _scope;
+    final generation = _accountGeneration;
+    Future<void> save(Map<String, Object?> tokens) async {
+      if (generation == _accountGeneration && scope == _scope && !_disposed) {
+        await settings.setTrackingCredentials('$scope:$service', {
+          ...credentials,
+          ...tokens,
+        });
+      }
+    }
+
     return switch (service) {
       'anilist' => AniListTracker(
         token: credentials['token'] as String,
@@ -113,27 +158,40 @@ final class TrackingController extends ChangeNotifier {
   }
 
   /// Looks for changed progress and sends what is waiting.
-  Future<void> reconcile() async {
+  Future<void> reconcile({bool automatic = false}) async {
     final vault = library.library;
     final connected = services.where(isConnected).toList();
     if (_running || vault == null || connected.isEmpty) return;
+    final scope = vault.profileKey;
+    final generation = _accountGeneration;
+    bool valid() =>
+        !_disposed &&
+        identical(library.library, vault) &&
+        _scope == scope &&
+        generation == _accountGeneration;
     _running = true;
     final client = _client();
     try {
-      final state = {...settings.trackingState};
+      final state = {...settings.trackingState(scope)};
       final reported = Map<String, Object?>.from(
         state['reported'] as Map? ?? const {},
       );
       final since = Map<String, Object?>.from(
         state['since'] as Map? ?? const {},
       );
-      final outbox = {for (final update in _outbox()) update.key: update};
+      final outbox = {for (final update in _outbox(scope)) update.key: update};
       final checkedAt = DateTime.now().millisecondsSinceEpoch;
       final lastCheck = (state['checked_at'] as num?)?.toInt() ?? 0;
       for (final work in library.works) {
         final listened = work.summary.lastListenedAt?.millisecondsSinceEpoch;
         // Never a protected work, and only what moved since the last look.
-        if (work.summary.isHhh || listened == null || listened <= lastCheck) {
+        if (work.summary.isHhh ||
+            settings.guestSource(
+              vault.manifest.libraryId,
+              work.summary.sourceId,
+            ) ||
+            listened == null ||
+            listened <= lastCheck) {
           continue;
         }
         for (final service in connected) {
@@ -148,7 +206,27 @@ final class TrackingController extends ChangeNotifier {
       final attempts = Map<String, Object?>.from(
         state['attempts'] as Map? ?? const {},
       );
-      for (final update in outbox.values) {
+      for (final queued in outbox.values) {
+        if (!valid()) return;
+        final summary = vault.workSummary(queued.workId);
+        if (summary == null ||
+            summary.isHhh ||
+            settings.guestSource(vault.manifest.libraryId, summary.sourceId)) {
+          attempts.remove(queued.key);
+          continue;
+        }
+        final update = _updateFor(
+          queued.service,
+          WorkView.fromSummary(summary),
+          vault,
+          reported,
+        );
+        if (update == null) continue;
+        if (automatic &&
+            (attempts[update.key] as int? ?? 0) >= _maximumAttempts) {
+          remaining.add(update.toJson());
+          continue;
+        }
         final tracker = _tracker(update.service, client);
         if (tracker == null) continue;
         try {
@@ -163,7 +241,7 @@ final class TrackingController extends ChangeNotifier {
         } on Object catch (error) {
           final tries = ((attempts[update.key] as num?)?.toInt() ?? 0) + 1;
           attempts[update.key] = tries;
-          if (tries < _maximumAttempts) remaining.add(update.toJson());
+          remaining.add(update.toJson());
           problem ??= '${_label(update.service)} ist gerade nicht erreichbar.';
           FundusLog.instance.warn('tracking.send.failed', {
             'service': update.service,
@@ -171,14 +249,14 @@ final class TrackingController extends ChangeNotifier {
           });
         }
       }
+      if (!valid()) return;
+      _problemScope = scope;
       state
         ..['reported'] = reported
-        ..['outbox'] = remaining.length > _maximumOutbox
-            ? remaining.sublist(remaining.length - _maximumOutbox)
-            : remaining
+        ..['outbox'] = remaining
         ..['attempts'] = attempts
         ..['checked_at'] = checkedAt;
-      await settings.setTrackingState(state);
+      await settings.setTrackingState(scope, state);
       _lastProblem = problem;
     } finally {
       client.close();

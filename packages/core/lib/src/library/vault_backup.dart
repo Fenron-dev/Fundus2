@@ -2,6 +2,131 @@ part of 'fundus_library.dart';
 
 const _maxBackupBytes = 2 * 1024 * 1024 * 1024;
 const _payload = 'fundus-backup.zip';
+const _inventory = '.library/backup-inventory-v1.json';
+
+Map<String, int> _backupCounts(sqlite.Database db) => {
+  for (final table in const [
+    'works',
+    'files',
+    'work_files',
+    'progress',
+    'bookmarks',
+    'notes',
+  ])
+    table: db.select('SELECT count(*) FROM $table').single.values.single as int,
+};
+
+Future<
+  ({
+    int works,
+    int files,
+    int notes,
+    int bookmarks,
+    int positions,
+    int sidecars,
+    int? missingMedia,
+    int compared,
+    int different,
+  })
+>
+_probeBackup(File archive, String? password, Directory? compareWith) async {
+  final restored = await _restoreBackup(
+    archive,
+    Directory.systemTemp,
+    password,
+  );
+  try {
+    final db = sqlite.sqlite3.open(
+      FundusLibrary._databaseFile(restored).path,
+      mode: sqlite.OpenMode.readOnly,
+    );
+    try {
+      final counts = _backupCounts(db);
+      int? missingMedia;
+      int compared = 0, different = 0;
+      if (compareWith != null) {
+        final saved = await LibraryManifest.read(
+          FundusLibrary._manifestFile(restored),
+        );
+        final current = await LibraryManifest.read(
+          FundusLibrary._manifestFile(compareWith),
+        );
+        if (saved.libraryId == current.libraryId && db.userVersion >= 8) {
+          // Use only paths obtained from the live vault, never paths supplied
+          // by the archive. No media paths or excerpts leave this worker.
+          final live = sqlite.sqlite3.open(
+            FundusLibrary._databaseFile(compareWith).path,
+            mode: sqlite.OpenMode.readOnly,
+          );
+          try {
+            final root = await compareWith.resolveSymbolicLinks();
+            final paths = {
+              for (final row in live.select(
+                "SELECT id,path FROM files WHERE source_id='local'",
+              ))
+                row['id']: row['path'] as String,
+            };
+            var missing = 0;
+            for (final item in db.select(
+              "SELECT DISTINCT f.id,f.size FROM files f JOIN work_files wf ON wf.file_id=f.id WHERE wf.role='content' AND f.source_id='local'",
+            )) {
+              final path = paths[item['id']];
+              if (path == null) {
+                missing++;
+                continue;
+              }
+              final media = File(p.join(root, path));
+              try {
+                if (!p.isWithin(root, await media.resolveSymbolicLinks()) ||
+                    await media.length() != item['size']) {
+                  missing++;
+                }
+              } on FileSystemException {
+                missing++;
+              }
+            }
+            missingMedia = missing;
+            const query = '''SELECT w.id,w.title,
+              (SELECT COUNT(*) FROM notes n WHERE n.work_id=w.id) AS notes,
+              (SELECT COUNT(*) FROM bookmarks b WHERE b.work_id=w.id) AS marks,
+              (SELECT COUNT(*) FROM progress r WHERE r.work_id=w.id) AS positions
+              FROM works w''';
+            for (final sample in db.select('$query ORDER BY w.id LIMIT 25')) {
+              final row = live.select('$query WHERE w.id=?', [sample['id']]);
+              compared++;
+              if (row.isEmpty ||
+                  jsonEncode(row.single.values.toList()) !=
+                      jsonEncode(sample.values.toList())) {
+                different++;
+              }
+            }
+          } finally {
+            live.close();
+          }
+        }
+      }
+      final sidecars = await restored
+          .list(recursive: true, followLinks: false)
+          .where((e) => e is File && p.split(e.path).contains('_fundus'))
+          .length;
+      return (
+        works: counts['works']!,
+        files: counts['files']!,
+        notes: counts['notes']!,
+        bookmarks: counts['bookmarks']!,
+        positions: counts['progress']!,
+        sidecars: sidecars,
+        missingMedia: missingMedia,
+        compared: compared,
+        different: different,
+      );
+    } finally {
+      db.close();
+    }
+  } finally {
+    await restored.delete(recursive: true);
+  }
+}
 
 Future<void> _snapshotBackup(
   Directory root,
@@ -95,7 +220,8 @@ Future<void> _packBackup(
   zip.create(packed.path);
   try {
     await zip.addFile(snapshot, '.library/index.db');
-    final added = <String>{'.library/index.db'};
+    final added = <String>{'.library/index.db', _inventory};
+    final lengths = <String, int>{'.library/index.db': await snapshot.length()};
     for (final relative in roots) {
       final directory = Directory(p.join(root.path, relative));
       final type = await FileSystemEntity.type(
@@ -121,8 +247,30 @@ Future<void> _packBackup(
             name.endsWith('.part')) {
           continue;
         }
+        lengths[name] = await entity.length();
         await zip.addFile(entity, name);
       }
+    }
+    final db = sqlite.sqlite3.open(
+      snapshot.path,
+      mode: sqlite.OpenMode.readOnly,
+    );
+    try {
+      final manifest = await LibraryManifest.read(
+        FundusLibrary._manifestFile(root),
+      );
+      final inventory = File(p.join(staging.path, 'inventory.json'));
+      await inventory.writeAsString(
+        jsonEncode({
+          'library': manifest.libraryId,
+          'schema': db.userVersion,
+          'counts': _backupCounts(db),
+          'lengths': lengths,
+        }),
+      );
+      await zip.addFile(inventory, _inventory);
+    } finally {
+      db.close();
     }
   } finally {
     zip.close();
@@ -219,6 +367,7 @@ Future<Directory> _restoreBackup(
     }
     var size = 0;
     final names = <String>{};
+    final lengths = <String, int>{};
     for (final entry in archive) {
       final name = entry.name.replaceAll('\\', '/');
       if (p.posix.normalize(name) != name) {
@@ -246,6 +395,7 @@ Future<Directory> _restoreBackup(
         throw const FormatException('Ungültiger Sicherungspfad.');
       }
       await _extractFile(entry, target);
+      if (name != _inventory) lengths[name] = entry.size;
     }
     input.close();
     input = null;
@@ -264,11 +414,46 @@ Future<Directory> _restoreBackup(
       mode: sqlite.OpenMode.readOnly,
     );
     try {
-      if (db.userVersion > FundusDatabase.schemaVersion ||
-          db.select('PRAGMA integrity_check').single.values.single != 'ok') {
+      final tables = db
+          .select("SELECT name FROM sqlite_master WHERE type='table'")
+          .map((r) => r['name'])
+          .toSet();
+      if (db.userVersion < 1 ||
+          db.userVersion > FundusDatabase.schemaVersion ||
+          !tables.containsAll([
+            'works',
+            'files',
+            'work_files',
+            'progress',
+            'notes',
+            'bookmarks',
+          ]) ||
+          (db.userVersion >= 8 && !tables.contains('sources')) ||
+          db.select('PRAGMA integrity_check').single.values.single != 'ok' ||
+          db.select('PRAGMA foreign_key_check').isNotEmpty) {
         throw const FormatException(
           'Die gesicherte Datenbank ist beschädigt oder zu neu.',
         );
+      }
+      final inventory = File(
+        p.join(restored.path, '.library', p.posix.basename(_inventory)),
+      );
+      if (await inventory.exists()) {
+        final data = jsonDecode(await inventory.readAsString());
+        bool matches(Object? recorded, Map<String, int> actual) =>
+            recorded is Map &&
+            recorded.length == actual.length &&
+            actual.entries.every((e) => recorded[e.key] == e.value);
+        if (data is! Map ||
+            data['library'] != manifest.libraryId ||
+            data['schema'] != db.userVersion ||
+            !matches(data['counts'], _backupCounts(db)) ||
+            !matches(data['lengths'], lengths)) {
+          throw const FormatException(
+            'Sicherung stimmt nicht mit ihrem Inventar überein.',
+          );
+        }
+        await inventory.delete();
       }
     } finally {
       db.close();

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:fundus_core/fundus_core.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import '../app/app_settings.dart';
 import '../app/vault_access.dart';
@@ -65,6 +66,8 @@ final class VaultBackups {
       await access.remember(folder.path);
       await settings.saveBackupPassword(id, password);
       await settings.updateBackup(id, {
+        'root': root,
+        'destination': destination,
         'directory': folder.path,
         'days': days,
         'keep': keep,
@@ -72,7 +75,8 @@ final class VaultBackups {
         'enabled': true,
         'last_automatic': null,
         'error': null,
-        if (settings.backupState(id)['directory'] != folder.path)
+        if (settings.backupState(id)['destination'] != destination ||
+            settings.backupState(id)['root'] != root)
           'owned': <String>[],
       });
       _retry = null;
@@ -110,6 +114,36 @@ final class VaultBackups {
     }
   }
 
+  Future<bool> exportAndroid(
+    FundusLibrary vault,
+    Directory cache, {
+    String? password,
+  }) async {
+    if (_running) throw StateError('Eine Sicherung läuft bereits.');
+    _running = true;
+    try {
+      final stage = await cache.createTemp('fundus-export-');
+      try {
+        final day = DateTime.now().toIso8601String().substring(0, 10);
+        final file = File(p.join(stage.path, 'fundus-sicherung-$day.zip'));
+        await vault.backupTo(file, password: password);
+        const channel = MethodChannel('dev.fundus/android_storage_access');
+        final saved = await channel.invokeMethod<bool>('exportBackup', {
+          'path': file.path,
+        });
+        if (saved != true) return false;
+        await settings.updateBackup(vault.manifest.libraryId, {
+          'verified': DateTime.now().toUtc().toIso8601String(),
+        });
+        return true;
+      } finally {
+        await stage.delete(recursive: true);
+      }
+    } finally {
+      _running = false;
+    }
+  }
+
   Future<void> check({DateTime? now, bool force = false}) async {
     final vault = library.library;
     if (vault == null || _disposed || _running || library.isScanning) return;
@@ -127,9 +161,19 @@ final class VaultBackups {
     }
     _running = true;
     try {
+      if (plan['root'] != await vault.root.resolveSymbolicLinks()) {
+        await settings.updateBackup(id, {
+          'error':
+              'Sicherungsplan pausiert. Geänderten Bibliotheksordner über „Plan ändern“ bestätigen.',
+        });
+        return;
+      }
       final folder = Directory(plan['directory'] as String);
       if (!await folder.exists()) await access.unlock(folder.path);
       if (!await folder.exists()) throw StateError('Ziel nicht erreichbar');
+      if (await folder.resolveSymbolicLinks() != plan['destination']) {
+        throw StateError('Sicherungsziel wurde geändert.');
+      }
       final password = plan['encrypted'] == true
           ? settings.backupPassword(id)
           : null;
@@ -140,6 +184,12 @@ final class VaultBackups {
       final target = File(p.join(folder.path, name));
       if (!identical(vault, library.library) || _disposed) return;
       await vault.backupTo(target, password: password);
+      if (_disposed ||
+          !identical(vault, library.library) ||
+          await vault.root.resolveSymbolicLinks() != plan['root'] ||
+          await folder.resolveSymbolicLinks() != plan['destination']) {
+        return;
+      }
       final previous = plan['owned'];
       final owned = [
         name,

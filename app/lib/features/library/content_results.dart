@@ -12,21 +12,51 @@ class ContentResults extends StatefulWidget {
 }
 
 class _ContentResultsState extends State<ContentResults> {
-  Future<({List<ContentHit> hits, int skipped, bool limited})>? _job;
+  ContentSearchSession? _session;
+  Stream<ContentSearchResult>? _job;
   Object? _source;
+  Object? _works;
+  Set<String> _allowed = const {};
   bool _locked = true;
+
+  @override
+  void didUpdateWidget(ContentResults oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.query != oldWidget.query) {
+      _session?.cancel();
+      _job = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _session?.close();
+    super.dispose();
+  }
+
   void _start(FundusScopeState scope) {
     final vault = scope.library.library;
     if (vault == null) return;
     _source = vault;
     _locked = !scope.protection.isUnlocked;
-    setState(
-      () => _job = vault.searchContent(widget.query, {
-        for (final w in scope.library.works)
-          if (!scope.protection.hides(w)) w.id,
-      }),
-    );
+    final session = _session ??= ContentSearchSession(vault);
+    final visible = {
+      for (final w in scope.library.works)
+        if (!scope.protection.hides(w)) w.id,
+    };
+    _works = scope.library.works;
+    _allowed = visible;
+    setState(() => _job = session.search(widget.query, visible));
   }
+
+  Widget _cancel() => TextButton.icon(
+    onPressed: () {
+      _session?.cancel();
+      setState(() => _job = null);
+    },
+    icon: const Icon(Icons.stop_circle_outlined),
+    label: const Text('Suche abbrechen'),
+  );
 
   Future<void> _open(FundusScopeState scope, ContentHit hit) async {
     final work = scope.library.workById(hit.workId);
@@ -58,8 +88,14 @@ class _ContentResultsState extends State<ContentResults> {
   @override
   Widget build(BuildContext context) {
     final scope = FundusScope.of(context);
+    final changed = !identical(_works, scope.library.works);
+    _works = scope.library.works;
     if (_source != scope.library.library ||
-        _locked == scope.protection.isUnlocked) {
+        _locked == scope.protection.isUnlocked ||
+        (changed && _allowed.any((id) => scope.library.workById(id) == null))) {
+      _allowed = const {};
+      _session?.close();
+      _session = null;
       _job = null;
     }
     if (_job == null) {
@@ -81,8 +117,9 @@ class _ContentResultsState extends State<ContentResults> {
         ),
       );
     }
-    return FutureBuilder<({List<ContentHit> hits, int skipped, bool limited})>(
-      future: _job,
+    return StreamBuilder<ContentSearchResult>(
+      key: ObjectKey(_job),
+      stream: _job,
       builder: (context, snapshot) {
         if (snapshot.hasError) {
           return Center(
@@ -92,8 +129,14 @@ class _ContentResultsState extends State<ContentResults> {
             ),
           );
         }
-        if (snapshot.connectionState != ConnectionState.done) {
-          return const Center(child: CircularProgressIndicator());
+        final running = snapshot.connectionState != ConnectionState.done;
+        if (!snapshot.hasData) {
+          return Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [const CircularProgressIndicator(), _cancel()],
+            ),
+          );
         }
         final data = snapshot.requireData;
         final hits = data.hits.where((h) {
@@ -108,6 +151,7 @@ class _ContentResultsState extends State<ContentResults> {
                 title: Text(
                   '${data.limited ? "Erste " : ""}${hits.length} Fundstellen',
                 ),
+                trailing: running ? _cancel() : null,
                 subtitle: data.skipped == 0
                     ? null
                     : Text(

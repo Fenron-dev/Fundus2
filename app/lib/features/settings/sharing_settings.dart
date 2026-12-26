@@ -141,6 +141,14 @@ class _Sharing extends StatelessWidget {
                 ],
               ),
               const SizedBox(height: FundusSpace.x4),
+              if (session == null && host.canInviteGuest)
+                OutlinedButton.icon(
+                  onPressed: () => _inviteGuest(context),
+                  icon: const Icon(Icons.person_outline),
+                  label: const Text('Gastauswahl freigeben'),
+                ),
+              if (session?.guest != null)
+                const Text('Gasteinladung · nur ausgewählte Werke lesen'),
               if (session == null)
                 OutlinedButton.icon(
                   onPressed: host.beginPairing,
@@ -164,7 +172,18 @@ class _Sharing extends StatelessWidget {
             'Server, die dieses Gerät selbst verwendet.',
             style: theme.textTheme.bodySmall?.copyWith(color: tokens.textFaint),
           ),
-          if (host.pairedDevices.isEmpty)
+          for (final g in host.guests)
+            ListTile(
+              title: Text('Gast · ${g.device.name}'),
+              subtitle: Text(
+                '${g.grant.workIds.length} Werke · ${g.grant.until?.toLocal().toString().substring(0, 16) ?? "bis zum Serverstopp"}',
+              ),
+              trailing: TextButton(
+                onPressed: () => host.revoke(g.device.id),
+                child: const Text('Zugang beenden'),
+              ),
+            ),
+          if (host.pairedDevices.isEmpty && host.guests.isEmpty)
             Padding(
               padding: const EdgeInsets.only(top: FundusSpace.x2),
               child: Text(
@@ -576,5 +595,99 @@ class _PairingInvitation extends StatelessWidget {
     final local = value.toLocal();
     String two(int number) => number.toString().padLeft(2, '0');
     return '${two(local.hour)}:${two(local.minute)} Uhr';
+  }
+}
+
+Future<void> _inviteGuest(BuildContext context) async {
+  final scope = FundusScope.of(context);
+  final vault = scope.library.library;
+  if (vault == null) return;
+  final groups = Discovery(
+    scope.settings,
+    vault,
+  ).groups.where((g) => g.kind != GroupKind.channel).toList();
+  final selected = <String>{};
+  var hours = 24;
+  final grant = await showDialog<Set<String>>(
+    context: context,
+    builder: (ctx) => ListenableBuilder(
+      listenable: scope.library,
+      builder: (_, child) => StatefulBuilder(
+        builder: (_, update) {
+          final works = scope.library.works
+              .where(
+                (w) =>
+                    identical(vault, scope.library.library) &&
+                    !w.summary.isHhh &&
+                    w.summary.sourceId == FundusDatabase.localSourceId,
+              )
+              .toList();
+          final ids = {
+            for (final g in groups.where((g) => selected.contains(g.id)))
+              for (final work in g.resolve(works, scope.savedViews)) work.id,
+          };
+          return AlertDialog(
+            title: const Text('Gastzugang'),
+            content: SizedBox(
+              width: MediaQuery.sizeOf(ctx).width,
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  const Text(
+                    'Die Auswahl bleibt auf die jetzt sichtbaren lokalen Werke begrenzt. Kein Zugriff auf persönliche Daten, geschützte Inhalte oder Steuerung. Empfangene Kopien bleiben auf dem Gastgerät.',
+                  ),
+                  if (groups.isEmpty)
+                    const Text(
+                      'Lege unter Entdecken zuerst ein Regal oder eine Medienwelt an.',
+                    ),
+                  for (final g in groups)
+                    CheckboxListTile(
+                      value: selected.contains(g.id),
+                      title: Text(g.name),
+                      onChanged: (v) => update(() {
+                        if (v == true) {
+                          selected.add(g.id);
+                        } else {
+                          selected.remove(g.id);
+                        }
+                      }),
+                    ),
+                  DropdownButton<int>(
+                    value: hours,
+                    isExpanded: true,
+                    items: [
+                      for (final n in [1, 6, 24, 72, 168, 0])
+                        DropdownMenuItem(
+                          value: n,
+                          child: Text(
+                            n == 0 ? 'Bis zum Serverstopp' : 'Für $n Stunden',
+                          ),
+                        ),
+                    ],
+                    onChanged: (v) => update(() => hours = v!),
+                  ),
+                  Text('${ids.length} freigegebene Werke'),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Abbrechen'),
+              ),
+              FilledButton(
+                onPressed: ids.isEmpty ? null : () => Navigator.pop(ctx, ids),
+                child: const Text('Gastcode erstellen'),
+              ),
+            ],
+          );
+        },
+      ),
+    ),
+  );
+  if (grant != null &&
+      context.mounted &&
+      identical(vault, scope.library.library)) {
+    scope.host.inviteGuest(grant, hours == 0 ? null : Duration(hours: hours));
   }
 }

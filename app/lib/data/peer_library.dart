@@ -291,7 +291,14 @@ class PeerLibraries extends ChangeNotifier {
       final entries = <ConnectedPeer>[];
       for (final offeredLibrary in offered) {
         final existing = current[offeredLibrary.id];
-        if (existing != null) {
+        if (existing != null &&
+            (existing.peer.token != peer.token ||
+                existing.peer.certificateFingerprint !=
+                    peer.certificateFingerprint ||
+                existing.peer.baseUrl != peer.baseUrl)) {
+          _connected.remove(existing.sourceId);
+          await existing.close();
+        } else if (existing != null) {
           existing.lastContactAt = DateTime.now();
           existing.refused = false;
           _connected[existing.sourceId] = existing;
@@ -430,6 +437,9 @@ class PeerLibraries extends ChangeNotifier {
   Future<void> _mirror(ConnectedPeer entry) async {
     final vault = library.library;
     if (vault == null) return;
+    if (entry.peer.isGuest) {
+      await settings.markGuestSource(vault.manifest.libraryId, entry.sourceId);
+    }
     entry.lastMirror = await FundusCatalogueMirror(
       library: vault,
       client: entry.client,
@@ -440,6 +450,7 @@ class PeerLibraries extends ChangeNotifier {
       // client-specific value is generous enough for normal libraries.
       coverLimit: 500,
     ).run();
+    if (entry.peer.isGuest) return;
     // Listen gehören der Bibliothek, nicht dem Gerät, auf dem sie entstanden
     // sind — sie reisen mit dem Katalog. Scheitert das, ist der Katalog
     // trotzdem da; eine fehlende Liste ist kein Grund, alles hinzuwerfen.
@@ -658,23 +669,75 @@ class PeerLibraries extends ChangeNotifier {
   ///
   /// A failure is not worth reporting: a laptop that went to sleep is the
   /// normal case, and the mark going out says it better than a message.
+  bool _checkingReachability = false;
+  VoidCallback? onChanges;
+  final _misses = <(String, String, String, String), int>{};
+  final _retryAt = <(String, String, String, String), DateTime>{};
+
   void _startPulse() {
     if (!_foreground) return;
-    _pulse ??= Timer.periodic(heartbeat, (_) async {
-      for (final entry in _connected.values.toList()) {
-        if (await entry.client.ping()) {
-          entry.lastContactAt = DateTime.now();
-          entry.refused = false;
-          library.library?.setSourceReachable(entry.sourceId, reachable: true);
-        } else {
-          library.library?.setSourceReachable(entry.sourceId, reachable: false);
-        }
+    _pulse ??= Timer.periodic(heartbeat, (_) => unawaited(checkReachability()));
+  }
+
+  /// A single authenticated ping covers all libraries on the same connection.
+  Future<void> checkReachability() async {
+    if (!_foreground || _checkingReachability) return;
+    _checkingReachability = true;
+    try {
+      final groups = <(String, String, String, String), List<ConnectedPeer>>{};
+      for (final entry in _connected.values) {
+        final p = entry.peer;
+        (groups[(p.serverId, p.baseUrl, p.certificateFingerprint, p.token)] ??=
+                [])
+            .add(entry);
       }
-      notifyListeners();
-    });
+      _misses.removeWhere((key, _) => !groups.containsKey(key));
+      _retryAt.removeWhere((key, _) => !groups.containsKey(key));
+      await Future.wait(
+        groups.entries.map((group) async {
+          final key = group.key;
+          final due = _retryAt[key];
+          if (due != null && due.isAfter(DateTime.now())) return;
+          final client = group.value.first.client;
+          final last = client.changeHint;
+          final ok = await client.ping();
+          if (!_foreground || _pulse == null) return;
+          if (ok) {
+            if (client.changeHint != null &&
+                last != client.changeHint &&
+                group.value.any(
+                  (entry) => identical(_connected[entry.sourceId], entry),
+                )) {
+              onChanges?.call();
+            }
+            _retryAt.remove(key);
+            _misses.remove(key);
+          } else {
+            final failures = ((_misses[key] ?? 0) + 1).clamp(1, 4);
+            _misses[key] = failures;
+            _retryAt[key] = DateTime.now().add(
+              heartbeat * (1 << (failures - 1)),
+            );
+          }
+          for (final entry in group.value) {
+            if (!identical(_connected[entry.sourceId], entry)) continue;
+            if (ok) {
+              entry.lastContactAt = DateTime.now();
+              entry.refused = false;
+            }
+            library.library?.setSourceReachable(entry.sourceId, reachable: ok);
+          }
+        }),
+      );
+      if (_foreground && _pulse != null) notifyListeners();
+    } finally {
+      _checkingReachability = false;
+    }
   }
 
   void _stopPulse() {
+    _retryAt.clear();
+    _misses.clear();
     _pulse?.cancel();
     _pulse = null;
   }

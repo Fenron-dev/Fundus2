@@ -8,6 +8,7 @@ import '../../app/fundus_scope.dart';
 import '../../data/download_controller.dart';
 import '../../data/work_view.dart';
 import 'offline_settings_sheet.dart';
+import 'travel_plan.dart';
 
 /// Downloads and offline copies.
 ///
@@ -79,6 +80,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
       return Column(
         children: [
           const OfflineSettingsButton(),
+          const TravelButton(),
           Expanded(
             child: FundusEmptyState(
               title: 'Nichts heruntergeladen',
@@ -102,6 +104,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         const OfflineSettingsButton(),
+        const TravelButton(),
         if (_selected.isNotEmpty)
           _SelectionBar(
             count: _selected.length,

@@ -13,6 +13,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../data/library_controller.dart';
+import '../data/discovery.dart';
 import '../data/vault_backups.dart';
 import '../data/podcast_subscriptions.dart';
 import '../data/remote_player.dart';
@@ -312,6 +313,8 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
     // security-scoped bookmark restored before the server opens it.
     host.unlockPath = (path) => vaultAccess.unlock(path);
     peerLibraries.addListener(_bump);
+    downloads.downloadHours = () =>
+        (settings.downloadStart, settings.downloadEnd);
     downloads.addListener(_bump);
     offline.addListener(_bump);
     offline.inUseWorkIds = () => {
@@ -321,6 +324,16 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
       if (photos.isOpen && photos.work != null) photos.work!.id,
     };
     sync.onCheckpointsConfirmed = () => unawaited(offline.run());
+    peerLibraries.onChanges = () {
+      if (!mounted || _backgrounded) return;
+      _idleRounds = 0;
+      unawaited(catchUpWithPeers());
+    };
+    sync.focusWork = () =>
+        textReader.work?.id ?? reader.work?.id ?? player.work?.id;
+    sync.refreshCatalogue = (peer) async {
+      if (mounted && !peerLibraries.isBusy) await peerLibraries.connect(peer);
+    };
     photos.addListener(_bump);
     protection.addListener(_applyProtection);
     _privacyActivity();
@@ -390,6 +403,7 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
   /// Handy in der Hand den Stand vom Mac schon kennt.
   static const catchUpEvery = Duration(seconds: 45);
   Timer? _catchUp;
+  int _idleRounds = 0;
   Timer? _libraryScanTimer;
   bool _metadataConflictOpen = false;
   final Set<String> _offeredMetadataConflicts = {};
@@ -524,22 +538,41 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
   /// hat, und nur die betroffenen Zeilen werden aufgefrischt.
   Future<void> catchUpWithPeers() async {
     if (!mounted || settings.peers.isEmpty) return;
-    final touched = await sync.pullRecent();
-    if (!mounted || touched.isEmpty) return;
-    for (final workId in touched) {
-      library.refreshWork(workId);
+    for (var round = 0; round < 4; round++) {
+      final touched = await sync.pullRecent();
+      if (!mounted) return;
+      _idleRounds = touched.isEmpty && !sync.hasMore
+          ? (_idleRounds + 1).clamp(0, 3)
+          : 0;
+      for (final id in touched) {
+        library.refreshWork(id);
+      }
+      if (!sync.hasMore || _backgrounded || sync.isBusy) break;
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      if (!mounted || _backgrounded) return;
     }
   }
 
   void _startCatchingUp() {
     if (_catchUp != null || !mounted) return;
-    _catchUp ??= Timer.periodic(
-      catchUpEvery,
-      (_) => unawaited(catchUpWithPeers()),
-    );
+    final delay = sync.hasMore
+        ? const Duration(seconds: 2)
+        : catchUpEvery * (1 + _idleRounds);
+    _catchUp = Timer(delay, () async {
+      final current = _catchUp;
+      try {
+        await catchUpWithPeers();
+      } finally {
+        if (mounted && !_backgrounded && identical(current, _catchUp)) {
+          _catchUp = null;
+          _startCatchingUp();
+        }
+      }
+    });
   }
 
   void _stopCatchingUp() {
+    _idleRounds = 0;
     _catchUp?.cancel();
     _catchUp = null;
   }
@@ -605,7 +638,7 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
       // genau dann nie losgezogen. Deshalb geht er hier.
       _pushOpenWork();
       usage.flush(partial: true);
-      unawaited(tracking.reconcile());
+      unawaited(tracking.reconcile(automatic: true));
       player.saveProgress(checkpoint: true);
       if (reader.isOpen) reader.saveProgress(checkpoint: true);
       if (textReader.isOpen) textReader.saveProgress(checkpoint: true);
@@ -815,6 +848,7 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
     downloads.removeListener(_bump);
     offline.removeListener(_bump);
     sync.onCheckpointsConfirmed = null;
+    sync.refreshCatalogue = null;
     offline.dispose();
     podcasts.removeListener(_bump);
     podcasts.dispose();
@@ -826,7 +860,7 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
     player.browsableWorks = null;
     player.playWorkById = null;
     peerLibraries.removeListener(_wireSources);
-    _pushTimer?.cancel();
+    _cancelPushTimers();
     _stopCatchingUp();
     player.removeListener(_syncWhenClosed);
     reader.removeListener(_syncWhenClosed);
@@ -866,6 +900,8 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
     photos.close();
     await player.close();
     await library.library?.flushSidecarWrites();
+    protection.lock();
+    _cancelPushTimers();
     await library.switchProfile(id);
     _filter = const WorkFilter();
     navigation.reset(const DashboardRoute());
@@ -1162,8 +1198,9 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
   Future<void> tuneChannel(
     String name,
     List<QueueEntry> entries,
-    Duration at,
-  ) async {
+    Duration at, {
+    ChannelGuide? liveGuide,
+  }) async {
     final vault = library.library;
     if (vault == null ||
         entries.isEmpty ||
@@ -1181,6 +1218,34 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
       linear: true,
       startOffset: at,
     );
+    final next = liveGuide?.programme.nextStart(DateTime.now());
+    if (liveGuide != null && next != null) {
+      player.scheduleChannelStart(next, () async {
+        if (!mounted ||
+            !identical(vault, library.library) ||
+            !player.isLinear) {
+          return;
+        }
+        final schedule = liveGuide.guide(DateTime.now());
+        final items = <QueueEntry>[];
+        for (final row in schedule) {
+          final work = library.workById(row.workId);
+          if (work != null && !_hidesFromLists(work)) {
+            items.add(QueueEntry(work: work, track: row.track));
+          }
+        }
+        if (items.isNotEmpty) {
+          await tuneChannel(
+            name,
+            items,
+            items.first.track.fileId == schedule.first.track.fileId
+                ? schedule.first.offset
+                : Duration.zero,
+            liveGuide: liveGuide,
+          );
+        }
+      });
+    }
     if (player.work case final work?) {
       await _fillTheScreen(work, opened: player.failure == null);
     }
@@ -1270,8 +1335,13 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
   }
 
   String? _lastOpenWorkId;
-  Timer? _pushTimer;
-  String? _pushing;
+  final _pushTimers = <String, Timer>{};
+  void _cancelPushTimers() {
+    for (final timer in _pushTimers.values) {
+      timer.cancel();
+    }
+    _pushTimers.clear();
+  }
 
   /// Sends one work's position out, at most once every few seconds.
   ///
@@ -1279,12 +1349,12 @@ class FundusScopeState extends State<FundusScope> with WidgetsBindingObserver {
   /// per notification would be a burst of network for one decision. The delay
   /// is short enough that picking up the other device finds it there.
   void _pushSoon(String workId) {
-    if (_pushing == workId && (_pushTimer?.isActive ?? false)) return;
-    _pushing = workId;
-    _pushTimer?.cancel();
-    _pushTimer = Timer(const Duration(seconds: 2), () {
-      _pushing = null;
-      unawaited(sync.pushWork(workId));
+    if (_pushTimers.containsKey(workId)) return;
+    final vault = library.library;
+    unawaited(sync.enqueue(workId));
+    _pushTimers[workId] = Timer(const Duration(seconds: 2), () {
+      _pushTimers.remove(workId);
+      if (identical(vault, library.library)) unawaited(sync.pushWork(workId));
     });
   }
 

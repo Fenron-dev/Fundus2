@@ -27,6 +27,7 @@ class DashboardScreen extends StatefulWidget {
 
 class _DashboardScreenState extends State<DashboardScreen> {
   Set<String> _hiddenFromDashboard = const {};
+  String? _dashboardProfile;
   Map<String, int> _votes = const {};
   Object? _voteSource;
   Object? _cachedWorks;
@@ -57,7 +58,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
       _cachedWorks = null;
       _hiddenFromDashboard = {..._hiddenFromDashboard, work.id};
     });
-    await scope.settings.setDashboardWorkVisible(work.id, false);
+    final profile = scope.library.library?.profileKey;
+    if (profile != null) {
+      await scope.settings.setDashboardWorkVisible(profile, work.id, false);
+    }
   }
 
   @override
@@ -75,9 +79,13 @@ class _DashboardScreenState extends State<DashboardScreen> {
   Widget build(BuildContext context) {
     final scope = FundusScope.of(context);
     final stage = FundusStageSize.of(context);
-    if (_hiddenFromDashboard.isEmpty &&
-        scope.settings.dashboardHiddenWorkIds.isNotEmpty) {
-      _hiddenFromDashboard = scope.settings.dashboardHiddenWorkIds.toSet();
+    final profile = scope.library.library?.profileKey;
+    if (_dashboardProfile != profile) {
+      _dashboardProfile = profile;
+      _cachedWorks = null;
+      _hiddenFromDashboard = profile == null
+          ? const {}
+          : scope.settings.dashboardHiddenWorkIds(profile).toSet();
     }
     final allWorks = scope.library.works;
     // The desktop header search is intentionally global. On the dashboard it

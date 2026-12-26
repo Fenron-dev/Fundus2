@@ -1,5 +1,20 @@
 part of 'discovery_page.dart';
 
+Iterable<Airing> _week(ChannelGuide guide, DateTime now) sync* {
+  for (var i = 0; i <= 7; i++) {
+    final at = guide.programme.fixedStart(
+      DateTime(now.year, now.month, now.day + i),
+    );
+    if (at != null &&
+        !at.isBefore(now) &&
+        at.isBefore(
+          DateTime(now.year, now.month, now.day + 7, now.hour, now.minute),
+        )) {
+      yield* guide.guide(at, count: 1);
+    }
+  }
+}
+
 class _Guide extends StatefulWidget {
   const _Guide({required this.group, required this.works});
   final Programme group;
@@ -15,7 +30,8 @@ class _GuideState extends State<_Guide> {
   Timer? timer;
   Object? _vault;
   String? _signature;
-  String get signature => widget.works.map((w) => w.id).join('/');
+  String get signature =>
+      '${widget.group.toJson()} / ${widget.works.map((w) => '${w.id}:${w.origin}').join('/')}';
   @override
   void dispose() {
     timer?.cancel();
@@ -31,13 +47,39 @@ class _GuideState extends State<_Guide> {
       guide = null;
     });
     try {
-      final tracks = await vault.channelTracks(
-        widget.works.map((w) => w.id).toSet(),
-      );
+      final replacement = Discovery(scope.settings, vault).groups
+          .where(
+            (g) =>
+                g.id == widget.group.fallbackShelf && g.kind == GroupKind.shelf,
+          )
+          .firstOrNull;
+      final fallback =
+          replacement
+              ?.resolve(scope.library.works, scope.savedViews)
+              .where(
+                (w) =>
+                    w.mediaType?.showsVideo == true &&
+                    w.origin != FundusOrigin.unreachable,
+              )
+              .map((w) => w.id)
+              .toSet() ??
+          <String>{};
+      final ids = widget.works.map((w) => w.id).toSet();
+      final all = await vault.channelTracks({...ids, ...fallback});
+      final tracks = {
+        for (final id in ids)
+          id: scope.library.workById(id)?.origin == FundusOrigin.unreachable
+              ? <LibraryPlaybackTrack>[]
+              : all[id] ?? <LibraryPlaybackTrack>[],
+      };
       if (!mounted || vault != scope.library.library || key != signature) {
         return;
       }
-      guide = ChannelGuide(widget.group, tracks);
+      guide = ChannelGuide(
+        widget.group,
+        tracks,
+        fallback: {for (final id in fallback) id: all[id] ?? []},
+      );
       _vault = vault;
       _signature = key;
       timer?.cancel();
@@ -66,6 +108,7 @@ class _GuideState extends State<_Guide> {
       widget.group.name,
       entries,
       live ? schedule.first.offset : Duration.zero,
+      liveGuide: live ? guide : null,
     );
   }
 
@@ -86,6 +129,24 @@ class _GuideState extends State<_Guide> {
           label: Text(busy ? 'Lese Laufzeiten …' : 'Programm anzeigen'),
         ),
         if (error != null) Text(error!),
+        if (current != null && current.substitutes.isNotEmpty)
+          Text('${current.substitutes.length} Ersatzwerke aus dem Regal'),
+        if (current != null && current.programme.weekly.isNotEmpty)
+          ExpansionTile(
+            title: const Text('Die nächsten sieben Tage'),
+            children: [
+              for (final row in _week(current, DateTime.now()))
+                ListTile(
+                  title: Text(
+                    '${_days[row.start.weekday - 1]} · ${row.start.toString().substring(11, 16)}',
+                  ),
+                  subtitle: Text(
+                    scope.library.workById(row.workId)?.title ??
+                        'Nicht verfügbar',
+                  ),
+                ),
+            ],
+          ),
         if (current != null && current.skipped > 0)
           Text(
             '${current.skipped} Dateien ohne bekannte Laufzeit ausgelassen.',

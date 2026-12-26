@@ -131,18 +131,19 @@ final class FundusAudioHandler extends BaseAudioHandler {
             ),
     );
 
+    final speech = _player.isSpeechSessionActive || _player.isSpeechFileLoaded;
     playbackState.add(
       PlaybackState(
         controls: [
-          MediaControl.skipToPrevious,
+          if (!speech) MediaControl.skipToPrevious,
           if (_player.isPlaybackRequested)
             MediaControl.pause
           else
             MediaControl.play,
-          MediaControl.skipToNext,
+          if (!speech) MediaControl.skipToNext,
         ],
-        systemActions: const {MediaAction.seek},
-        androidCompactActionIndices: const [0, 1, 2],
+        systemActions: speech ? const {} : const {MediaAction.seek},
+        androidCompactActionIndices: speech ? const [0] : const [0, 1, 2],
         processingState:
             _player.isLoadingTrack ||
                 (_player.isPlaybackRequested && !_player.isPlaying)

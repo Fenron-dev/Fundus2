@@ -256,6 +256,7 @@ class AppSettings extends ChangeNotifier {
     String workId,
     SpeechProfile? profile, {
     String? language,
+    String? seriesKey,
   }) {
     final activeLanguage =
         language ?? profile?.language ?? speechLanguageOverride(workId) ?? 'en';
@@ -266,6 +267,7 @@ class AppSettings extends ChangeNotifier {
             (dictionary.language == null ||
                 dictionary.language == activeLanguage))
           ...dictionary.entries,
+      if (seriesKey != null) ...speechPronunciations(seriesKey),
       ...speechPronunciations(workId),
     };
   }
@@ -768,21 +770,29 @@ class AppSettings extends ChangeNotifier {
   /// Works hidden from the dashboard's recent/continue rails on this device.
   /// Progress and catalogue metadata remain untouched; this is only a local
   /// presentation preference and therefore must not be written to the vault.
-  List<String> get dashboardHiddenWorkIds {
-    final value = _values['dashboard_hidden_work_ids'];
+  List<String> dashboardHiddenWorkIds(String profile) {
+    final value =
+        _values['dashboard_hidden_work_ids:$profile'] ??
+        (profile.endsWith(':default')
+            ? _values['dashboard_hidden_work_ids']
+            : null);
     return value is List
         ? value.whereType<String>().where((id) => id.isNotEmpty).toList()
         : const [];
   }
 
-  Future<void> setDashboardWorkVisible(String workId, bool visible) async {
-    final hidden = {...dashboardHiddenWorkIds};
+  Future<void> setDashboardWorkVisible(
+    String profile,
+    String workId,
+    bool visible,
+  ) async {
+    final hidden = {...dashboardHiddenWorkIds(profile)};
     if (visible) {
       hidden.remove(workId);
     } else {
       hidden.add(workId);
     }
-    await _set('dashboard_hidden_work_ids', hidden.toList()..sort());
+    await _set('dashboard_hidden_work_ids:$profile', hidden.toList()..sort());
   }
 
   /// Renames this device, unless the new name says nothing.
@@ -958,13 +968,13 @@ class AppSettings extends ChangeNotifier {
 
   /// What was last reported and what still waits to be, by service and
   /// work. Holds no secrets: ids and numbers only.
-  Map<String, Object?> get trackingState {
-    final value = _values['tracking_state'];
+  Map<String, Object?> trackingState(String scope) {
+    final value = _values['tracking_state:$scope'];
     return value is Map ? Map<String, Object?>.from(value) : const {};
   }
 
-  Future<void> setTrackingState(Map<String, Object?> value) =>
-      _set('tracking_state', value);
+  Future<void> setTrackingState(String scope, Map<String, Object?> value) =>
+      _set('tracking_state:$scope', value);
 
   /// The security bookmarks that let macOS reach a folder again after a
   /// restart, by folder. They belong to this machine and this installation,
@@ -1011,6 +1021,30 @@ class AppSettings extends ChangeNotifier {
 
   Future<void> saveDiscovery(String key, Map<String, Object?> data) =>
       _set('discovery', {..._map('discovery'), key: data});
+
+  bool guestSource(String libraryId, String id) =>
+      _map('guest_sources')['$libraryId/$id'] == true;
+  Future<void> markGuestSource(String libraryId, String id) =>
+      _set('guest_sources', {..._map('guest_sources'), '$libraryId/$id': true});
+
+  int get downloadStart =>
+      (_values['download_start'] as int? ?? 0).clamp(0, 23);
+  int get downloadEnd => (_values['download_end'] as int? ?? 0).clamp(0, 23);
+  Future<void> setDownloadHours(int start, int end) async {
+    await _set('download_start', start.clamp(0, 23));
+    await _set('download_end', end.clamp(0, 23));
+  }
+
+  int deviceLimit(String id) =>
+      (_map('peer_rate_limits')[id] as int? ?? 0).clamp(0, 128);
+  Future<void> setDeviceLimit(String id, int mib) => _set('peer_rate_limits', {
+    ..._map('peer_rate_limits'),
+    id: mib.clamp(0, 128),
+  });
+
+  Map<String, Object?> syncState(String key) => _map('sync_v2:$key');
+  Future<void> saveSyncState(String key, Map<String, Object?> value) =>
+      _set('sync_v2:$key', value);
 
   Map<String, Object?> transferReceipt(String key) {
     final data = _map('transfer_receipts')[key];

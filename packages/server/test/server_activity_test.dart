@@ -4,6 +4,31 @@ import 'package:shelf/shelf.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test('concurrent transfers share one device bandwidth limit', () async {
+    final activity = ServerActivity(deviceLimit: (id) => 1);
+    final handle = activity.observe(
+      (_) => Response.ok(List<int>.filled(65536, 1)),
+    );
+    final clock = Stopwatch()..start();
+    await Future.wait([
+      for (var i = 0; i < 2; i++)
+        () async {
+          final result = await handle(
+            Request(
+              'GET',
+              Uri.parse(
+                'https://localhost/v1/libraries/example/files/item/content',
+              ),
+              context: {'fundus_device_id': 'device'},
+              headers: {'x-fundus-transfer': 'download'},
+            ),
+          );
+          await result.read().drain<void>();
+        }(),
+    ]);
+    expect(activity.bytesFor('device'), 131072);
+    expect(clock.elapsedMilliseconds, greaterThanOrEqualTo(110));
+  });
   test(
     'active streams are counted while read and released when cancelled',
     () async {

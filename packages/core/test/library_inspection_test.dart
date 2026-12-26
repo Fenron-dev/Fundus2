@@ -46,10 +46,32 @@ void main() {
       );
       expect(result.hits.where((h) => h.kind == 'Notiz'), hasLength(1));
       expect((await vault.searchContent('leuchtturm', {})).hits, isEmpty);
+      final session = ContentSearchSession(vault);
+      addTearDown(session.close);
+      final first = await session.search('leuchtturm', {id}).toList();
+      expect(first.last.hits.where((h) => h.kind == 'Buchtext'), hasLength(2));
+      expect(first.length, greaterThan(1));
+      expect(session.indexedFiles, 2);
+      final again = await session.search('Hafen', {id}).toList();
+      expect(again.last.hits, hasLength(2));
+      expect(session.indexedFiles, 2);
+      File(track.absolutePath).writeAsStringSync('Ein ganz neuer Text.');
+      final changed = await session.search('Hafen', {id}).toList();
+      expect(changed.last.hits, hasLength(1));
+      expect(session.indexedFiles, 3);
+      final hidden = await session.search('Hafen', {}).toList();
+      expect(hidden.last.hits, isEmpty);
+      File(
+        track.absolutePath,
+      ).writeAsStringSync('Anfang\n\nDer Leuchtturm am Hafen.');
+      await vault.flushSidecarWrites();
+      File('${media.path}/_fundus/meta.yaml')
+        ..createSync(recursive: true)
+        ..writeAsStringSync('title: [');
       final all = await vault.checkLibrary(works.map((w) => w.id).toSet());
       expect(
         all.map((e) => e.category),
-        containsAll(['Identischer Inhalt', 'Dateischaden']),
+        containsAll(['Identischer Inhalt', 'Dateischaden', 'Begleitdatei']),
       );
       expect(
         (await vault.checkLibrary({id})).map((e) => e.category),

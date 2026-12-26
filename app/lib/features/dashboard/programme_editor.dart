@@ -55,6 +55,73 @@ class _ProgrammeEditorState extends State<ProgrammeEditor> {
       if (v != null) setState(() => update(v));
     },
   );
+  Future<void> _chooseDay(int day, FundusScopeState scope) async {
+    final vault = scope.library.library;
+    String filter = '';
+    final chosen = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, update) => ListenableBuilder(
+          listenable: Listenable.merge([scope.library, scope.protection]),
+          builder: (_, _) {
+            final works = identical(vault, scope.library.library)
+                ? group
+                      .resolve(scope.library.works, scope.savedViews)
+                      .where((w) => w.title.toLowerCase().contains(filter))
+                      .toList()
+                : <WorkView>[];
+            return AlertDialog(
+              title: Text(_days[day - 1]),
+              content: SizedBox(
+                width: MediaQuery.sizeOf(ctx).width * .75,
+                height: MediaQuery.sizeOf(ctx).height * .55,
+                child: Column(
+                  children: [
+                    TextField(
+                      decoration: const InputDecoration(
+                        labelText: 'Sendung suchen',
+                      ),
+                      onChanged: (v) =>
+                          update(() => filter = v.trim().toLowerCase()),
+                    ),
+                    ListTile(
+                      title: const Text('Rotation fortsetzen'),
+                      onTap: () => Navigator.pop(ctx, ''),
+                    ),
+                    Expanded(
+                      child: works.isEmpty
+                          ? const Text('Keine Sendung für diese Auswahl.')
+                          : ListView.builder(
+                              itemCount: works.length,
+                              itemBuilder: (_, i) => ListTile(
+                                title: Text(works[i].title),
+                                selected: works[i].id == group.weekly[day],
+                                onTap: () => Navigator.pop(ctx, works[i].id),
+                              ),
+                            ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+    if (!mounted ||
+        chosen == null ||
+        !identical(vault, scope.library.library)) {
+      return;
+    }
+    setState(() {
+      if (chosen.isEmpty) {
+        group.weekly.remove(day);
+      } else if (scope.library.workById(chosen) != null) {
+        group.weekly[day] = chosen;
+      }
+    });
+  }
+
   Widget _option(String label, bool value, ValueChanged<bool> update) =>
       FilterChip(
         label: Text(label),
@@ -264,10 +331,62 @@ class _ProgrammeEditorState extends State<ProgrammeEditor> {
                     (v) => group.rotation = int.parse(v),
                   ),
                   _menu(
-                    'Start der Rotation am 01.01.2020 (Ortszeit)',
+                    'Sendestart (Ortszeit)',
                     '${group.startHour}',
                     {for (var i = 0; i < 24; i++) '$i': '$i Uhr'},
                     (v) => group.startHour = int.parse(v),
+                  ),
+                  _menu(
+                    'Minute',
+                    '${group.startMinute}',
+                    {
+                      for (var i = 0; i < 60; i++)
+                        '$i': i.toString().padLeft(2, '0'),
+                    },
+                    (v) => group.startMinute = int.parse(v),
+                  ),
+                  _option(
+                    'Wiederholungen durch gleichmäßige Verteilung begrenzen',
+                    group.spreadRepeats,
+                    (v) => group.spreadRepeats = v,
+                  ),
+                  if (group.spreadRepeats)
+                    const Text(
+                      'Verteilt Folgen über den gesamten Umlauf. Die Blockgröße entfällt.',
+                    ),
+                  _menu(
+                    'Ersatz bei fehlenden Dateien',
+                    group.fallbackShelf,
+                    {
+                      '': 'Nur aus dem Sender',
+                      for (final shelf in widget.store.groups.where(
+                        (g) => g.kind == GroupKind.shelf,
+                      ))
+                        shelf.id: shelf.name,
+                    },
+                    (v) => group.fallbackShelf = v,
+                  ),
+                  ExpansionTile(
+                    title: const Text('Wochenplan'),
+                    children: [
+                      const Text(
+                        'Eine feste Sendung unterbricht am gewählten Tag zur Startzeit die laufende Rotation.',
+                      ),
+                      for (var d = 1; d <= 7; d++)
+                        ListTile(
+                          title: Text(_days[d - 1]),
+                          subtitle: Text(
+                            group.weekly[d] == null
+                                ? 'Rotation fortsetzen'
+                                : scope.library
+                                          .workById(group.weekly[d]!)
+                                          ?.title ??
+                                      'Sendung fehlt · Ersatz prüfen',
+                          ),
+                          trailing: const Icon(Icons.edit_calendar),
+                          onTap: () => _chooseDay(d, scope),
+                        ),
+                    ],
                   ),
                   _option(
                     'Serien und Filme mischen',

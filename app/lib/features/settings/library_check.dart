@@ -5,6 +5,7 @@ import '../../app/app_navigation.dart';
 import '../../app/fundus_scope.dart';
 import '../library/metadata_import_conflict_dialog.dart';
 import 'settings_shell.dart';
+import '../work/edition_compare.dart';
 
 class LibraryCheck extends StatefulWidget {
   const LibraryCheck({super.key});
@@ -130,9 +131,13 @@ class _LibraryCheckState extends State<LibraryCheck> {
                     ? const Icon(Icons.chevron_right)
                     : IconButton(
                         icon: const Icon(Icons.compare_arrows),
-                        tooltip: 'Vergleichswerk öffnen',
-                        onPressed: () =>
-                            scope.navigation.go(WorkRoute(finding.otherId!)),
+                        tooltip: 'Fassungen vergleichen',
+                        onPressed: () => compareEditions(
+                          context,
+                          scope,
+                          finding.workId,
+                          finding.otherId!,
+                        ),
                       ),
               ),
             if (findings.length > _limit)

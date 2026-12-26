@@ -288,7 +288,7 @@ class ServerHostController extends ChangeNotifier {
         // Was das andere Gerät gefragt hat und was es bekam — ohne diese
         // Zeilen ist „bei mir ist nichts erreichbar" nicht nachvollziehbar.
         requestObserver: _logRequest,
-        activity: activity = ServerActivity(),
+        activity: activity = ServerActivity(deviceLimit: settings.deviceLimit),
         onLibraryUnusable: _reopenLibrary,
         speechModelDirectory: () =>
             settings.phononServerModelDirectory ??
@@ -613,6 +613,31 @@ class ServerHostController extends ChangeNotifier {
   }
 
   /// Opens a pairing window. It closes by itself after a few minutes.
+  List<({FundusPairedDevice device, GuestGrant grant})> get guests =>
+      _pairing?.guests ?? [];
+  bool get canInviteGuest =>
+      isRunning && _shared != null && identical(library.library, _shared);
+  void inviteGuest(Set<String> ids, Duration? duration) {
+    final vault = _shared;
+    if (vault == null || !canInviteGuest) return;
+    final visible = {
+      for (final w in library.works)
+        if (ids.contains(w.id) &&
+            !w.summary.isHhh &&
+            w.summary.sourceId == FundusDatabase.localSourceId)
+          w.id,
+    };
+    if (visible.isEmpty) return;
+    _pairing?.begin(
+      guest: GuestGrant(
+        vault.manifest.libraryId,
+        visible,
+        duration == null ? null : DateTime.now().add(duration),
+      ),
+    );
+    notifyListeners();
+  }
+
   void beginPairing() {
     if (!isRunning || _address == null) return;
     _pairing?.begin();
@@ -923,6 +948,8 @@ class ServerHostController extends ChangeNotifier {
   /// the person has open, and switching sharing off must not take their
   /// library down with it.
   Future<void> _releaseRegistry() async {
+    _pairing?.endGuests();
+    _pairing?.cancel();
     _shared = null;
     final registry = _registry;
     _registry = null;

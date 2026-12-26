@@ -169,6 +169,26 @@ class FundusLog extends ChangeNotifier {
 
   void clear() {
     _entries.clear();
+    final target = _file;
+    if (target != null) {
+      // Serialize with appends so earlier writes cannot resurrect cleared data.
+      _writing = _writing.then((_) async {
+        try {
+          await target.writeAsString('', flush: true);
+          _writesSinceSizeCheck = 0;
+        } on FileSystemException {
+          _entries.add(
+            LogEntry(
+              at: DateTime.now(),
+              level: LogLevel.error,
+              event: 'log.clear.failed',
+              data: const {},
+            ),
+          );
+          notifyListeners();
+        }
+      });
+    }
     notifyListeners();
   }
 

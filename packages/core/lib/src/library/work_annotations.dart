@@ -1,6 +1,53 @@
 import 'dart:convert';
+import 'package:crypto/crypto.dart';
 
 import '../model/media_position.dart';
+
+/// A sorted digest lets both peers confirm a complete, unchanged index
+/// without transmitting one entry per work.
+String syncIndexDigest(
+  Map<String, ({String? position, String? marks})> entries,
+) {
+  final keys = entries.keys.toList()..sort();
+  return sha256
+      .convert(
+        utf8.encode(
+          jsonEncode([
+            for (final id in keys)
+              [id, entries[id]!.position, entries[id]!.marks],
+          ]),
+        ),
+      )
+      .toString();
+}
+
+String markVersion(
+  MediaPosition position,
+  String? fileId, {
+  String? label,
+  String? note,
+  String? quote,
+  String? color,
+}) => sha256
+    .convert(
+      utf8.encode(
+        jsonEncode([fileId, position.syncKey, label, note, quote, color]),
+      ),
+    )
+    .toString();
+
+/// Both fingerprints are checked again before applying an explicit decision.
+typedef MarkConflict = ({
+  String workId,
+  String id,
+  String localVersion,
+  String remoteVersion,
+  bool localDeleted,
+  bool remoteDeleted,
+  String description,
+  LibraryBookmark? bookmark,
+  LibraryHighlight? highlight,
+});
 
 final class LibraryRating {
   const LibraryRating({
@@ -64,6 +111,7 @@ final class LibraryNote {
 }
 
 final class LibraryHighlight {
+  static const defaultColor = '#FFF176';
   const LibraryHighlight({
     required this.id,
     required this.workId,
@@ -71,7 +119,7 @@ final class LibraryHighlight {
     required this.quote,
     required this.createdAt,
     this.fileId,
-    this.color = '#FFF176',
+    this.color = defaultColor,
     this.note,
   });
 
@@ -94,6 +142,7 @@ final class WorkAnnotations {
     this.highlights = const [],
     this.ratings = const [],
     this.deletedRatings = const {},
+    this.deletedMarks = const {},
   });
 
   final List<String> tags;
@@ -101,7 +150,33 @@ final class WorkAnnotations {
   /// Latest note, retained for compatibility with older callers.
   final String note;
   final List<LibraryNote> notes;
+  final Map<String, String> deletedMarks;
   final List<LibraryBookmark> bookmarks;
+  String? versionOf(String id) {
+    for (final b in bookmarks) {
+      if (b.id == id) {
+        return markVersion(
+          b.mediaPosition,
+          b.fileId,
+          label: b.label,
+          note: b.note,
+        );
+      }
+    }
+    for (final h in highlights) {
+      if (h.id == id) {
+        return markVersion(
+          h.mediaPosition,
+          h.fileId,
+          quote: h.quote,
+          note: h.note,
+          color: h.color,
+        );
+      }
+    }
+    return null;
+  }
+
   final List<LibraryHighlight> highlights;
   final List<LibraryRating> ratings;
 

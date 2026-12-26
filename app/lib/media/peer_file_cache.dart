@@ -16,7 +16,12 @@ final class TransferPaused implements Exception {
 /// Shared gateway for readers and downloads. A partial file resumes only
 /// under the same strong ETag; only verified complete files are published.
 final class PeerFileCache {
-  const PeerFileCache({required this.proxy, required this.directory});
+  const PeerFileCache({
+    required this.proxy,
+    required this.directory,
+    this.download = false,
+  });
+  final bool download;
   final FundusStreamProxy proxy;
   final Directory directory;
   static final Map<String, Future<String>> _inFlight = {};
@@ -102,6 +107,7 @@ final class PeerFileCache {
               proxy.uriFor(track.fileId, extension: p.extension(track.title)),
             )
             .timeout(const Duration(seconds: 20));
+        if (download) request.headers.set('x-fundus-transfer', 'download');
         request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
         if (offset > 0) {
           request.headers.set(HttpHeaders.rangeHeader, 'bytes=$offset-');

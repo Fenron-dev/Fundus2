@@ -249,6 +249,7 @@ class _SyncState extends State<_Sync> {
                     subtitle: Text(
                       [
                         peer.baseUrl,
+                        if (peer.isGuest) 'Gast · nur Lesen, kein Tracking',
                         if (peer.lastSyncAt != null)
                           'Letzter vollständiger Abgleich ${_when(peer.lastSyncAt!)}',
                         if (peer.lastAttemptAt != null &&
@@ -262,7 +263,7 @@ class _SyncState extends State<_Sync> {
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         IconButton(
-                          onPressed: sync.isBusy
+                          onPressed: sync.isBusy || peer.isGuest
                               ? null
                               : () => sync.syncWith(peer),
                           icon: Icon(

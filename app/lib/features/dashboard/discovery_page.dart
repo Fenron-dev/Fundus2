@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:fundus_design/fundus_design.dart' show FundusSpace;
+import 'package:fundus_design/fundus_design.dart'
+    show FundusSpace, FundusOrigin;
 import 'package:fundus_core/fundus_core.dart';
 import '../../app/app_navigation.dart';
 import '../../app/fundus_scope.dart';
@@ -12,6 +13,16 @@ import '../settings/settings_shell.dart';
 
 part 'programme_editor.dart';
 part 'programme_actions.dart';
+
+const _days = [
+  'Montag',
+  'Dienstag',
+  'Mittwoch',
+  'Donnerstag',
+  'Freitag',
+  'Samstag',
+  'Sonntag',
+];
 
 const _sections = {
   'picks': 'Vorschläge',

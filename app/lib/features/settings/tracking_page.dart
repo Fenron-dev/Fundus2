@@ -31,6 +31,22 @@ class TrackingPage extends StatelessWidget {
           'geschützte Werke. Gemeldet wird, wo das Werk mit dem Dienst '
           'verknüpft ist.',
       children: [
+        const Text(
+          'Verbindungen gelten nur für das aktuelle Profil dieser Bibliothek.',
+        ),
+        if (tracking.requiresReconnection)
+          const Text(
+            'Bisherige geräteweite Konten sind pausiert. Bitte für dieses Profil neu verbinden.',
+          ),
+        if (tracking.failed.isNotEmpty)
+          SettingsCard(
+            child: Text(
+              [
+                'Automatische Versuche pausiert. Mit „Jetzt abgleichen“ erneut senden.',
+                ...tracking.failed,
+              ].join('\n'),
+            ),
+          ),
         if (tracking.lastProblem case final problem?)
           SettingsCard(
             child: Text(
@@ -40,9 +56,13 @@ class TrackingPage extends StatelessWidget {
               ),
             ),
           ),
-        const _AniListCard(),
-        const _MalCard(),
-        const _TraktCard(),
+        if (scope.library.library == null)
+          const Text('Bitte zuerst eine Bibliothek öffnen.')
+        else ...[
+          const _AniListCard(),
+          const _MalCard(),
+          const _TraktCard(),
+        ],
         if (TrackingController.services.any(tracking.isConnected))
           SettingsCard(
             child: Row(

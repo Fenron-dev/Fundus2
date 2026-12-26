@@ -114,6 +114,18 @@ class PlaybackController extends ChangeNotifier {
   /// Der Name der Liste, die läuft, oder null bei einem einzelnen Werk.
   String? _queueName;
   bool _linear = false;
+  Timer? _scheduleSwitch;
+  void scheduleChannelStart(
+    DateTime when,
+    Future<void> Function() switchProgramme,
+  ) {
+    _scheduleSwitch?.cancel();
+    if (!_linear || _disposed) return;
+    _scheduleSwitch = Timer(when.difference(DateTime.now()), () {
+      if (!_disposed && _linear && _playing) unawaited(switchProgramme());
+    });
+  }
+
   bool Function(WorkView)? mayPlay;
   bool get isLinear => _linear;
 
@@ -806,6 +818,7 @@ class PlaybackController extends ChangeNotifier {
   /// Werk. Die Reihenfolge ist der Punkt — den Stand des alten Werks unter
   /// dem neuen Namen zu speichern wäre schlimmer als ihn zu verlieren.
   Future<void> _stopWhatIsPlaying({int? preserveSpeechSessionId}) async {
+    _scheduleSwitch?.cancel();
     _linear = false;
     _loadEpoch++;
     if (_work == null && _sources.isEmpty) return;
@@ -880,16 +893,16 @@ class PlaybackController extends ChangeNotifier {
     bool cancelled() => _disposed || epoch != _loadEpoch;
     final source = currentSource;
     if (source == null) return;
-    // Wechselt die Zeile das Werk, gehört der bisherige Stand noch dem alten
-    // — geschrieben wird er, bevor das neue übernimmt.
+    // The old checkpoint was saved before moving the queue index.
     final owner = ownerAt(_index);
     if (owner != null && mayPlay?.call(owner) == false) {
       await close();
       return;
     }
     if (owner != null && owner.id != _work?.id) {
-      saveProgress();
       _work = owner;
+      _duration = source.duration;
+      _setPosition(at);
       final chapters = await _library?.playbackChapters(owner.id) ?? const [];
       if (cancelled()) return;
       _chapters = chapters;
@@ -1131,6 +1144,7 @@ class PlaybackController extends ChangeNotifier {
   }
 
   Future<void> seek(Duration value) async {
+    if (isSpeechSessionActive || isSpeechFileLoaded) return;
     await _engine.seek(value);
     _setPosition(value);
     notifyListeners();
@@ -1145,14 +1159,16 @@ class PlaybackController extends ChangeNotifier {
   /// „Titel wiederholen" is about what happens when a track *ends*; someone
   /// who asks for the next one is not asking for this one again.
   Future<void> next() async {
+    if (isSpeechSessionActive || isSpeechFileLoaded) return;
     final epoch = _pauseEpoch;
     final target = _nextIndex(manual: true);
     if (target == null) {
       await pause();
       _ended = true;
-      _markFinished();
+      notifyListeners();
       return;
     }
+    saveProgress(checkpoint: true);
     _index = target;
     await _openCurrent();
     // Nur spielen, wenn wirklich etwas geöffnet wurde. Sonst hieße
@@ -1171,6 +1187,7 @@ class PlaybackController extends ChangeNotifier {
       await seek(Duration.zero);
       return;
     }
+    saveProgress(checkpoint: true);
     _index = _order[at - 1];
     await _openCurrent();
     if (_failure == null && epoch == _pauseEpoch) await _play();
@@ -1258,6 +1275,7 @@ class PlaybackController extends ChangeNotifier {
     final epoch = _pauseEpoch;
     final index = _sources.indexWhere((s) => s.fileId == chapter.fileId);
     if (index >= 0 && index != _index) {
+      saveProgress(checkpoint: true);
       _index = index;
       await _openCurrent(at: chapter.position);
       if (_failure == null && epoch == _pauseEpoch) await _play();
@@ -1438,6 +1456,7 @@ class PlaybackController extends ChangeNotifier {
 
   Future<void> _playIndex(int index) async {
     final epoch = _pauseEpoch;
+    saveProgress(checkpoint: true);
     _index = index;
     try {
       await _openCurrent();
@@ -1563,6 +1582,7 @@ class PlaybackController extends ChangeNotifier {
   }
 
   Future<void> close() async {
+    _scheduleSwitch?.cancel();
     _linear = false;
     _loadEpoch++;
     _loadingTrack = false;
@@ -1663,11 +1683,6 @@ class PlaybackController extends ChangeNotifier {
     }
   }
 
-  void _markFinished() {
-    saveProgress(finished: true);
-    notifyListeners();
-  }
-
   void _startSaveTimer() {
     _saveTimer?.cancel();
     final interval =
@@ -1689,6 +1704,7 @@ class PlaybackController extends ChangeNotifier {
     if (_disposed) return;
     saveProgress(checkpoint: true);
     _disposed = true;
+    _scheduleSwitch?.cancel();
     _loadEpoch++;
     _endPlaybackRequest();
     _saveTimer?.cancel();

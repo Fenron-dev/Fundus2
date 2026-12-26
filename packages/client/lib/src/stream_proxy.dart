@@ -113,6 +113,7 @@ final class FundusStreamProxy {
       for (final header in [
         HttpHeaders.ifNoneMatchHeader,
         HttpHeaders.ifModifiedSinceHeader,
+        'x-fundus-transfer',
         HttpHeaders.ifRangeHeader,
       ]) {
         final value = request.headers.value(header);

@@ -672,8 +672,10 @@ class _LogCardState extends State<_LogCard> {
                 child: const Text('Als Datei sichern'),
               ),
               OutlinedButton(
-                onPressed: entries.isEmpty ? null : _log.clear,
-                child: const Text('Leeren'),
+                onPressed: entries.isEmpty && _log.file == null
+                    ? null
+                    : _log.clear,
+                child: const Text('Auch Protokolldatei leeren'),
               ),
             ],
           ),

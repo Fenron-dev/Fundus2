@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -318,6 +320,13 @@ class _SpeechTransport extends StatelessWidget {
                 crossAxisAlignment: WrapCrossAlignment.center,
                 spacing: FundusSpace.x2,
                 children: [
+                  if (speech.currentSentence case final sentence?)
+                    Text(
+                      sentence,
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodyMedium,
+                    ),
                   TextButton(
                     onPressed: () => speech.skipSentences(-2),
                     child: const Text('−2 Sätze'),
@@ -440,6 +449,11 @@ Future<void> _showSpeechOptions(BuildContext context) async {
                     await scope.settings.setSpeechRate(workId, value);
                     await scope.textSpeech.setRate(value);
                   },
+                ),
+                TextButton.icon(
+                  onPressed: () => _compareVoices(sheet, scope),
+                  icon: const Icon(Icons.headphones),
+                  label: const Text('Stimmen an dieser Textstelle vergleichen'),
                 ),
                 TextButton.icon(
                   onPressed: () => _copySpeechSettingsFromAnotherWork(sheet),
@@ -573,8 +587,10 @@ Future<void> _showSpeechDictionary(BuildContext context, {String? word}) async {
   final scope = FundusScope.of(context);
   final workId = scope.textReader.work?.id;
   if (workId == null) return;
+  final seriesKey = _seriesKey(scope);
   Future<void> edit(
     BuildContext dialog, {
+    String? target,
     String? source,
     String? spoken,
   }) async {
@@ -584,10 +600,13 @@ Future<void> _showSpeechDictionary(BuildContext context, {String? word}) async {
       spoken: spoken,
     );
     if (entry == null) return;
-    final entries = {...scope.settings.speechPronunciations(workId)};
+    if (scope.textReader.work?.id != workId || seriesKey != _seriesKey(scope)) {
+      return;
+    }
+    final entries = {...scope.settings.speechPronunciations(target ?? workId)};
     if (source != null) entries.remove(source);
     entries[entry.key] = entry.value;
-    await scope.settings.setSpeechPronunciations(workId, entries);
+    await scope.settings.setSpeechPronunciations(target ?? workId, entries);
     final language =
         scope.textReader.resolveSpeechLanguage()?.language ??
         SpeechLanguage.english;
@@ -599,6 +618,7 @@ Future<void> _showSpeechDictionary(BuildContext context, {String? word}) async {
       scope.settings.effectiveSpeechPronunciations(
         workId,
         profile,
+        seriesKey: _seriesKey(scope),
         language: SpeechLanguageResolver.code(language),
       ),
     );
@@ -630,6 +650,7 @@ Future<void> _showSpeechDictionary(BuildContext context, {String? word}) async {
         final effective = scope.settings.effectiveSpeechPronunciations(
           workId,
           profile,
+          seriesKey: _seriesKey(scope),
           language: languageCode,
         );
         final dictionaries = scope.settings.speechDictionaries
@@ -677,6 +698,7 @@ Future<void> _showSpeechDictionary(BuildContext context, {String? word}) async {
                       scope.settings.effectiveSpeechPronunciations(
                         workId,
                         profile,
+                        seriesKey: _seriesKey(scope),
                         language: languageCode,
                       ),
                     );
@@ -686,6 +708,45 @@ Future<void> _showSpeechDictionary(BuildContext context, {String? word}) async {
                 const Text(
                   'In den Einstellungen sind noch keine Wörterbücher angelegt.',
                 ),
+              if (seriesKey != null) ...[
+                const Divider(),
+                const Text('Aussprache für die ganze Serie'),
+                for (final entry
+                    in scope.settings.speechPronunciations(seriesKey).entries)
+                  ListTile(
+                    title: Text(entry.key),
+                    subtitle: Text(entry.value),
+                    onTap: () => edit(
+                      sheet,
+                      target: seriesKey,
+                      source: entry.key,
+                      spoken: entry.value,
+                    ),
+                    trailing: IconButton(
+                      icon: const Icon(Icons.delete_outline),
+                      tooltip: 'Serieneintrag entfernen',
+                      onPressed: () async {
+                        await scope.settings.setSpeechPronunciations(
+                          seriesKey,
+                          {...scope.settings.speechPronunciations(seriesKey)}
+                            ..remove(entry.key),
+                        );
+                        scope.textSpeech.updatePronunciations(
+                          scope.settings.effectiveSpeechPronunciations(
+                            workId,
+                            profile,
+                            seriesKey: seriesKey,
+                            language: languageCode,
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                TextButton(
+                  onPressed: () => edit(sheet, target: seriesKey),
+                  child: const Text('Serienwort hinzufügen'),
+                ),
+              ],
               const Divider(),
               Text(
                 'Aktive Aussprache',
@@ -695,7 +756,7 @@ Future<void> _showSpeechDictionary(BuildContext context, {String? word}) async {
                 ListTile(
                   title: Text(entry.key),
                   subtitle: Text(
-                    '${entry.value}${own.containsKey(entry.key) ? ' · dieses Werk' : ' · Profil-Wörterbuch'}',
+                    '${entry.value}${own.containsKey(entry.key) ? ' · dieses Werk' : ' · Serie oder Wörterbuch'}',
                   ),
                   onTap: () =>
                       edit(sheet, source: entry.key, spoken: entry.value),
@@ -713,6 +774,7 @@ Future<void> _showSpeechDictionary(BuildContext context, {String? word}) async {
                               scope.settings.effectiveSpeechPronunciations(
                                 workId,
                                 profile,
+                                seriesKey: _seriesKey(scope),
                                 language: languageCode,
                               ),
                             );
@@ -804,6 +866,7 @@ Future<void> _toggleTextSpeech(BuildContext context) async {
         : scope.settings.effectiveSpeechPronunciations(
             workId,
             profile,
+            seriesKey: _seriesKey(scope),
             language: language == null
                 ? null
                 : SpeechLanguageResolver.code(language),
@@ -815,13 +878,13 @@ Future<void> _toggleTextSpeech(BuildContext context) async {
     paragraphPauseMs: profile?.paragraphPauseMs ?? 600,
     chapterPauseMs: profile?.chapterPauseMs ?? 1500,
     voice:
-        profile?.voice ??
         (workId == null || language == null
             ? null
             : scope.settings.speechVoice(
                 workId,
                 SpeechLanguageResolver.code(language),
-              )),
+              )) ??
+        profile?.voice,
   );
 }
 
@@ -1803,12 +1866,25 @@ Future<void> _exportHighlights(BuildContext context) async {
       ..writeln();
   }
   final safe = work.title.replaceAll(RegExp(r'[^A-Za-z0-9 _-]'), '').trim();
-  final target = await FilePicker.saveFile(
-    dialogTitle: 'Markierungen sichern',
-    fileName: '${safe.isEmpty ? 'Markierungen' : safe} — Markierungen.md',
-  );
-  if (target == null) return;
-  await File(target).writeAsString(lines.toString());
+  try {
+    final mobile = Platform.isAndroid || Platform.isIOS;
+    final target = await FilePicker.saveFile(
+      bytes: mobile ? utf8.encode(lines.toString()) : null,
+      dialogTitle: 'Markierungen sichern',
+      fileName: '${safe.isEmpty ? 'Markierungen' : safe} — Markierungen.md',
+    );
+    if (target == null) return;
+    if (!mobile) await File(target).writeAsString(lines.toString());
+  } on Object {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Markierungen konnten nicht gespeichert werden.'),
+        ),
+      );
+    }
+    return;
+  }
   if (!context.mounted) return;
   Navigator.of(context).pop();
 }
@@ -1939,5 +2015,185 @@ class _TextChapterBar extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+String? _seriesKey(FundusScopeState scope) {
+  final book = scope.textReader.work?.summary;
+  final name = book?.series?.trim().toLowerCase();
+  if (book == null || name == null || name.isEmpty) return null;
+  final identity = [
+    scope.library.library?.profileKey,
+    book.sourceId,
+    book.author.trim().toLowerCase(),
+    name,
+  ];
+  return 'series-${sha256.convert(utf8.encode(jsonEncode(identity)))}';
+}
+
+Future<void> _compareVoices(
+  BuildContext context,
+  FundusScopeState scope,
+) async {
+  final reader = scope.textReader;
+  final vault = scope.library.library;
+  final work = reader.work;
+  if (work == null) return;
+  final id = work.id;
+  final options = scope.settings;
+  final fallback = reader
+      .resolveSpeechLanguage(workOverride: options.speechLanguageOverride(id))
+      ?.language;
+  final profile = options.speechProfileFor(
+    id,
+    fallback == null ? '' : SpeechLanguageResolver.code(fallback),
+  );
+  final lang = reader
+      .resolveSpeechLanguage(
+        workOverride: profile?.language ?? options.speechLanguageOverride(id),
+      )
+      ?.language;
+  final directory =
+      profile?.modelDirectory ??
+      options.phononModelDirectory ??
+      scope.speechModels.installed;
+  final passage = reader
+      .speechPlan(maxCharacters: 220)
+      ?.segments
+      .firstOrNull
+      ?.text;
+  bool valid() =>
+      identical(vault, scope.library.library) &&
+      reader.work?.id == id &&
+      reader.isOpen &&
+      !scope.protection.hides(work);
+  void fail(String text) {
+    if (context.mounted) {
+      ScaffoldMessenger.maybeOf(
+        context,
+      )?.showSnackBar(SnackBar(content: Text(text)));
+    }
+  }
+
+  if (directory == null || lang == null || passage == null) {
+    fail('Bitte eine Textstelle und ein passendes Sprachmodell auswählen.');
+    return;
+  }
+  final code = SpeechLanguageResolver.code(lang);
+  final speech = scope.textSpeech;
+  if (speech.isActive) await speech.stop();
+  try {
+    if (Platform.isMacOS) {
+      await scope.vaultAccess.unlock(directory);
+      if (profile?.voicesDirectory case final voices?) {
+        await scope.vaultAccess.unlock(voices);
+      }
+    }
+    if (!valid() || !context.mounted) return;
+    final voices = await speech.availableVoices(
+      modelDirectory: directory,
+      language: lang,
+      voicesDirectory: profile?.voicesDirectory,
+    );
+    if (!valid() || !context.mounted) return;
+    if (voices.isEmpty) {
+      fail('Keine Stimme für diese Sprache verfügbar.');
+      return;
+    }
+    String? playing;
+    final chosen = await showDialog<String>(
+      context: context,
+      builder: (ctx) => ListenableBuilder(
+        listenable: Listenable.merge([
+          scope.protection,
+          scope.library,
+          reader,
+          speech,
+        ]),
+        builder: (_, child) {
+          if (!valid()) {
+            return const AlertDialog(
+              title: Text('Buch geschlossen oder gesperrt.'),
+            );
+          }
+          return AlertDialog(
+            title: const Text('Stimmen vergleichen'),
+            content: SizedBox(
+              width: MediaQuery.sizeOf(ctx).width,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(passage, maxLines: 4, overflow: TextOverflow.ellipsis),
+                  if (speech.failure != null) Text(speech.failure!),
+                  Flexible(
+                    child: ListView.builder(
+                      shrinkWrap: true,
+                      itemCount: voices.length,
+                      itemBuilder: (_, i) {
+                        final voice = voices[i];
+                        return ListTile(
+                          title: Text(voice),
+                          leading: IconButton(
+                            tooltip: 'Hörprobe',
+                            icon: Icon(
+                              playing == voice && speech.isActive
+                                  ? Icons.stop
+                                  : Icons.play_arrow,
+                            ),
+                            onPressed: () async {
+                              final same = playing == voice && speech.isActive;
+                              if (speech.isActive) await speech.stop();
+                              if (same || !valid() || !ctx.mounted) return;
+                              playing = voice;
+                              await speech.preview(
+                                modelDirectory: directory,
+                                language: lang,
+                                passage: passage,
+                                voice: voice,
+                                voicesDirectory: profile?.voicesDirectory,
+                                rate: options.speechRate(id),
+                                rules: profile?.textRules.toSet() ?? const {},
+                                pronunciations: options
+                                    .effectiveSpeechPronunciations(
+                                      id,
+                                      profile,
+                                      language: code,
+                                      seriesKey: _seriesKey(scope),
+                                    ),
+                              );
+                            },
+                          ),
+                          trailing: IconButton(
+                            tooltip: 'Für dieses Buch verwenden',
+                            icon: const Icon(Icons.check),
+                            onPressed: () => Navigator.pop(ctx, voice),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, ''),
+                child: const Text('Profilstimme'),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Schließen'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    if (playing != null && speech.isActive) await speech.stop();
+    if (chosen != null && valid()) {
+      await options.setSpeechVoice(id, code, chosen);
+    }
+  } on Object {
+    fail('Stimmen konnten nicht geladen werden. Modell und Sprache prüfen.');
   }
 }

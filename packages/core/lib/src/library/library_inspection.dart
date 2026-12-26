@@ -50,152 +50,182 @@ extension LibraryInspection on FundusLibrary {
     Set<String> visible, {
     int limit = 200,
   }) {
+    return inspect((vault) => vault._search(text, visible, limit));
+  }
+
+  Future<ContentSearchResult> _search(
+    String text,
+    Set<String> visible,
+    int limit, {
+    _TextIndex? index,
+    bool Function()? cancelled,
+    void Function(ContentSearchResult)? progress,
+  }) async {
+    final vault = this;
     final query = text.trim().toLowerCase();
-    return inspect((vault) async {
-      var skipped = 0;
-      final hits = <ContentHit>[];
-      if (query.isEmpty || limit < 1) {
-        return (hits: hits, skipped: 0, limited: false);
+    var skipped = 0;
+    final hits = <ContentHit>[];
+    if (query.isEmpty || limit < 1) {
+      return (hits: hits, skipped: 0, limited: false);
+    }
+    void match(String id, String kind, String body, [MediaPosition? at]) {
+      if (hits.length >= limit) return;
+      final index = body.toLowerCase().indexOf(query);
+      if (index < 0) return;
+      final start = (index - 50).clamp(0, body.length);
+      final end = (index + query.length + 88).clamp(0, body.length);
+      hits.add(
+        ContentHit(
+          id,
+          kind,
+          body.substring(start, end).replaceAll(RegExp(r'\s+'), ' '),
+          at,
+        ),
+      );
+    }
+
+    final candidates = vault._database.annotationWorkIds().intersection(
+      visible,
+    );
+    for (final id in candidates) {
+      if (hits.length >= limit) break;
+      final annotations = vault.loadAnnotations(id);
+      for (final note in annotations.notes) {
+        match(id, 'Notiz', note.markdown);
       }
-      void match(String id, String kind, String body, [MediaPosition? at]) {
-        if (hits.length >= limit) return;
-        final index = body.toLowerCase().indexOf(query);
-        if (index < 0) return;
-        final start = (index - 50).clamp(0, body.length);
-        final end = (index + query.length + 88).clamp(0, body.length);
-        hits.add(
-          ContentHit(
-            id,
-            kind,
-            body.substring(start, end).replaceAll(RegExp(r'\s+'), ' '),
-            at,
-          ),
+      for (final mark in annotations.bookmarks) {
+        match(
+          id,
+          'Lesezeichen',
+          [?mark.label, ?mark.note, ?mark.mediaPosition.label].join(' · '),
+          mark.mediaPosition.withFileId(mark.fileId),
         );
       }
-
-      final candidates = vault._database.worksWorthSyncing().intersection(
-        visible,
-      );
-      for (final id in candidates) {
-        if (hits.length >= limit) break;
-        final annotations = vault.loadAnnotations(id);
-        for (final note in annotations.notes) {
-          match(id, 'Notiz', note.markdown);
-        }
-        for (final mark in annotations.bookmarks) {
-          match(
-            id,
-            'Lesezeichen',
-            [?mark.label, ?mark.note, ?mark.mediaPosition.label].join(' · '),
-            mark.mediaPosition.withFileId(mark.fileId),
-          );
-        }
-        for (final mark in annotations.highlights) {
-          match(
-            id,
-            'Markierung',
-            [mark.quote, ?mark.note].join(' · '),
-            mark.mediaPosition.withFileId(mark.fileId),
-          );
-        }
+      for (final mark in annotations.highlights) {
+        match(
+          id,
+          'Markierung',
+          [mark.quote, ?mark.note].join(' · '),
+          mark.mediaPosition.withFileId(mark.fileId),
+        );
       }
-      final canonical = await vault.root.resolveSymbolicLinks();
-      for (final id in visible) {
+    }
+    final canonical = await vault.root.resolveSymbolicLinks();
+    final ids = visible.toList();
+    var emitted = 0;
+    void publish() {
+      if (progress != null && emitted != hits.length) {
+        progress((
+          hits: List<ContentHit>.of(hits),
+          skipped: skipped,
+          limited: false,
+        ));
+        emitted = hits.length;
+      }
+    }
+
+    publish();
+    for (var start = 0; start < ids.length; start += 400) {
+      if (hits.length >= limit || cancelled?.call() == true) break;
+      final tracks = vault._database.searchFiles(
+        ids.skip(start).take(400).toList(),
+      );
+      for (final track in tracks) {
+        final id = track.workId;
+        if (cancelled?.call() == true) break;
         if (hits.length >= limit) break;
-        final tracks = vault.playbackTracks(id);
-        for (final track in tracks) {
-          if (hits.length >= limit) break;
-          MediaPosition time(Duration t) => MediaPosition(
-            kind: MediaPositionKind.time,
-            fileId: track.fileId,
-            numericValue: t.inMilliseconds / 1000,
+        MediaPosition time(Duration t) => MediaPosition(
+          kind: MediaPositionKind.time,
+          fileId: track.fileId,
+          numericValue: t.inMilliseconds / 1000,
+        );
+        final extension = p.extension(track.title).toLowerCase();
+        final book = {
+          '.epub',
+          '.txt',
+          '.md',
+          '.markdown',
+          '.htm',
+          '.html',
+        }.contains(extension);
+        if (!book &&
+            {
+              '.mp3',
+              '.m4a',
+              '.m4b',
+              '.flac',
+              '.ogg',
+              '.opus',
+              '.mp4',
+              '.mkv',
+              '.wav',
+            }.contains(extension)) {
+          match(
+            id,
+            'Folge',
+            p.basenameWithoutExtension(track.title),
+            time(Duration.zero),
           );
-          final extension = p.extension(track.title).toLowerCase();
-          final book = {
-            '.epub',
-            '.txt',
-            '.md',
-            '.markdown',
-            '.htm',
-            '.html',
-          }.contains(extension);
-          if (!book &&
-              {
-                '.mp3',
-                '.m4a',
-                '.m4b',
-                '.flac',
-                '.ogg',
-                '.opus',
-                '.mp4',
-                '.mkv',
-                '.wav',
-              }.contains(extension)) {
-            match(
-              id,
-              'Folge',
-              p.basenameWithoutExtension(track.title),
-              time(Duration.zero),
-            );
-          }
-          if (track.isRemote) continue;
-          if (!book && !{'.mp3', '.m4a', '.m4b', '.mp4'}.contains(extension)) {
+        }
+        if (track.path == null) continue;
+        if (!book && !{'.mp3', '.m4a', '.m4b', '.mp4'}.contains(extension)) {
+          continue;
+        }
+        try {
+          final file = File(p.join(vault.root.path, track.path!));
+          if (!p.isWithin(canonical, await file.resolveSymbolicLinks())) {
+            skipped++;
             continue;
           }
-          try {
-            final file = File(track.absolutePath);
-            if (!p.isWithin(canonical, await file.resolveSymbolicLinks())) {
+          if (book) {
+            if (await file.length() > 128 * 1024 * 1024) {
               skipped++;
               continue;
             }
-            if (book) {
-              if (await file.length() > 128 * 1024 * 1024) {
-                skipped++;
-                continue;
-              }
-              for (final chapter in await FileTextSource.readOnWorker(
-                file.path,
-                track.title,
+            final chapters = index == null
+                ? await FileTextSource.readOnWorker(file.path, track.title)
+                : await index.candidates(file, track.title, id, query);
+            for (final chapter in chapters) {
+              if (cancelled?.call() == true) break;
+              final doc = chapter.document;
+              if (doc.paragraphs.isEmpty) continue;
+              MediaPosition at(int index, double offset) => doc.positionFor(
+                paragraphIndex: index,
+                innerOffset: offset,
+                fileId: track.fileId,
+                chapterId: chapter.id,
+              );
+              match(id, 'Kapitel', chapter.title, at(0, 0));
+              for (final result in doc.search(
+                query,
+                limit: limit - hits.length,
               )) {
-                final doc = chapter.document;
-                if (doc.paragraphs.isEmpty) continue;
-                MediaPosition at(int index, double offset) => doc.positionFor(
-                  paragraphIndex: index,
-                  innerOffset: offset,
-                  fileId: track.fileId,
-                  chapterId: chapter.id,
+                hits.add(
+                  ContentHit(
+                    id,
+                    'Buchtext',
+                    result.snippet,
+                    at(result.paragraphIndex, result.innerOffset),
+                  ),
                 );
-                match(id, 'Kapitel', chapter.title, at(0, 0));
-                for (final result in doc.search(
-                  query,
-                  limit: limit - hits.length,
-                )) {
-                  hits.add(
-                    ContentHit(
-                      id,
-                      'Buchtext',
-                      result.snippet,
-                      at(result.paragraphIndex, result.innerOffset),
-                    ),
-                  );
-                }
-                if (hits.length >= limit) break;
               }
-            } else {
-              for (final c
-                  in await const EmbeddedCoverExtractor().extractChapters(
-                    file,
-                  )) {
-                match(id, 'Kapitel', c.title, time(c.position));
-              }
+              if (hits.length >= limit) break;
             }
-          } on Object {
-            skipped++;
+          } else {
+            for (final c
+                in await const EmbeddedCoverExtractor().extractChapters(file)) {
+              match(id, 'Kapitel', c.title, time(c.position));
+            }
           }
+        } on Object {
+          skipped++;
         }
+        publish();
       }
-      return (hits: hits, skipped: skipped, limited: hits.length >= limit);
-    });
+      publish();
+      if (cancelled != null) await Future<void>.delayed(Duration.zero);
+    }
+    return (hits: hits, skipped: skipped, limited: hits.length >= limit);
   }
 
   Future<Map<String, List<LibraryPlaybackTrack>>> channelTracks(
@@ -206,6 +236,9 @@ extension LibraryInspection on FundusLibrary {
     for (final id in ids) {
       final items = <LibraryPlaybackTrack>[];
       for (final track in vault.playbackTracks(id)) {
+        if (!track.isRemote && !await File(track.absolutePath).exists()) {
+          continue;
+        }
         if (track.isRemote || track.duration != null) {
           items.add(track);
           continue;
@@ -311,6 +344,51 @@ extension LibraryInspection on FundusLibrary {
           );
         }
         volumes[seq.toInt()] = id;
+      }
+      if (work.sourceId == FundusDatabase.localSourceId) {
+        try {
+          final file = File(
+            p.join(
+              vault._workSidecarDirectory(work.sourcePath).path,
+              'meta.yaml',
+            ),
+          );
+          if (await file.exists()) {
+            if (!p.isWithin(root, await file.resolveSymbolicLinks()) ||
+                await file.length() > 4 * 1024 * 1024) {
+              add(
+                'Begleitdatei',
+                'meta.yaml liegt außerhalb der Bibliothek oder ist größer als 4 MiB.',
+              );
+            } else {
+              final meta = loadYaml(await file.readAsString());
+              if (meta is! Map ||
+                  (meta['title'] != null && meta['title'] is! String)) {
+                add('Begleitdatei', 'Ungültiger Aufbau von meta.yaml.');
+              }
+            }
+          }
+        } on Object {
+          add(
+            'Begleitdatei',
+            'meta.yaml ist nicht lesbar oder enthält fehlerhaftes YAML.',
+          );
+        }
+      }
+      final annotations = vault.loadAnnotations(id);
+      final fileIds = vault.contentFiles(id).map((f) => f.fileId).toSet();
+      final orphans =
+          [
+                ...annotations.bookmarks.map((e) => e.fileId),
+                ...annotations.highlights.map((e) => e.fileId),
+                ...annotations.ratings.map((e) => e.fileId),
+                vault.loadProgress(id)?.fileId,
+              ]
+              .whereType<String>()
+              .where((s) => s.isNotEmpty && !fileIds.contains(s))
+              .length;
+      if (orphans > 0) {
+        add('Zuordnung', 'Stände oder Marken ohne passende Datei · $orphans');
       }
       final episodes = <int, Set<int>>{};
       for (final track in vault.playbackTracks(id)) {

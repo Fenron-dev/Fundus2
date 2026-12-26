@@ -4,6 +4,69 @@ import 'package:sqlite3/sqlite3.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test(
+    'compare-and-set rejects stale and missing rows but accepts an exact retry',
+    () {
+      final db = FundusDatabase.inMemory();
+      addTearDown(db.close);
+      db.rawExecute('PRAGMA foreign_keys=OFF');
+      LibraryPlaybackProgress write(int expected, String operation) =>
+          db.saveMediaProgress(
+            workId: 'work',
+            fileId: 'file',
+            position: const MediaPosition(
+              kind: MediaPositionKind.time,
+              numericValue: 5,
+            ),
+            deviceId: 'device',
+            operationId: operation,
+            expectedRevision: expected,
+            finished: false,
+          );
+      expect(() => write(1, 'missing'), throwsA(isA<ProgressChanged>()));
+      expect(write(0, 'first').revision, 1);
+      expect(write(0, 'first').revision, 1);
+      expect(() => write(0, 'other'), throwsA(isA<ProgressChanged>()));
+      expect(write(1, 'second').revision, 2);
+      expect(() => write(1, 'late'), throwsA(isA<ProgressChanged>()));
+      expect(db.loadProgress('work')!.revision, 2);
+    },
+  );
+  test('schema 29 keeps marks and records deletions after migration', () async {
+    final dir = await Directory.systemTemp.createTemp('fundus-29-');
+    addTearDown(() => dir.delete(recursive: true));
+    File('${dir.path}/Documents/a.pdf')
+      ..createSync(recursive: true)
+      ..writeAsBytesSync([1]);
+    final v = await FundusLibrary.create(dir);
+    await v.index().drain<void>();
+    final work = v.listWorks().single.id;
+    final id = (await v.addBookmark(
+      workId: work,
+      fileId: v.playbackTracks(work).single.fileId,
+      position: const Duration(seconds: 1),
+    )).bookmarks.single.id;
+    await v.shutdown();
+    final old = sqlite3.open('${dir.path}/.library/index.db');
+    old.execute('DROP TABLE deleted_marks');
+    old.execute('DROP TABLE annotation_changes');
+    old.userVersion = 29;
+    old.close();
+    final next = await FundusLibrary.open(dir);
+    addTearDown(next.shutdown);
+    final version = next.loadAnnotations(work).versionOf(id)!;
+    final first = next.annotationPage(0).single.cursor;
+    expect(await next.applyMarkDeletion(work, id, '0' * 64), isFalse);
+    await next.deleteBookmark(work, id);
+    expect(next.loadAnnotations(work).deletedMarks[id], version);
+    expect(next.recoverableMarks(work).single.id, id);
+    expect(next.annotationPage(first).single.workId, work);
+    final restored = await next.recoverMark(work, id);
+    expect(restored, isNot(id));
+    expect(next.loadAnnotations(work).bookmarks.single.id, restored);
+    expect(next.recoverableMarks(work), isEmpty);
+    expect(next.loadAnnotations(work).deletedMarks[id], version);
+  });
   test('schema 28 keeps the latest work vote and preserves progress', () async {
     final root = await Directory.systemTemp.createTemp('fundus-28-');
     addTearDown(() => root.delete(recursive: true));

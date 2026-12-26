@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fundus/app/app_settings.dart';
@@ -146,8 +147,7 @@ void main() {
         baseUri: p.baseUri,
         token: p.token,
         httpClient: InProcessClient((request) async {
-          if (request.url.path.endsWith('/progress/$workId') &&
-              failures++ < 3) {
+          if (request.url.path.endsWith('/progress') && failures++ < 3) {
             return shelf.Response(503, body: '{}');
           }
           return server.handler(request);
@@ -282,12 +282,14 @@ void main() {
         baseUri: p.baseUri,
         token: p.token,
         httpClient: InProcessClient((request) async {
-          if (request.url.path.contains('/progress/')) {
-            seen.add(request.url.pathSegments.last);
-            return shelf.Response.ok(
-              '{"progress":null}',
-              headers: {'content-type': 'application/json'},
-            );
+          if (request.url.path.endsWith('/progress')) {
+            final reply = await server.handler(request);
+            final body = await reply.readAsString();
+            for (final item in jsonDecode(body)['changed']) {
+              expect(item['progress']['work_id'], item['work_id']);
+              seen.add(item['work_id'] as String);
+            }
+            return shelf.Response.ok(body, headers: reply.headers);
           }
           return server.handler(request);
         }),

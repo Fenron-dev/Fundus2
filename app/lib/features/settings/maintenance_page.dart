@@ -222,15 +222,26 @@ class _MaintenancePageState extends State<MaintenancePage> {
     final backups = FundusScope.of(context).backups;
     final password = await _passwordDialog(context);
     if (password == null || !mounted) return;
-    final stamp = DateTime.now().toIso8601String().substring(0, 10);
-    final target = await FilePicker.saveFile(
-      dialogTitle:
-          'Persönliche Bibliotheksdaten sichern (enthält private Daten)',
-      fileName: 'fundus-sicherung-$stamp.zip',
-    );
-    if (target == null || !mounted) return;
     setState(() => _working = true);
     try {
+      if (Platform.isAndroid) {
+        final saved = await backups.exportAndroid(
+          vault,
+          await getTemporaryDirectory(),
+          password: password.isEmpty ? null : password,
+        );
+        if (mounted && saved) {
+          setState(() => _message = 'Sicherung geprüft und exportiert.');
+        }
+        return;
+      }
+      final stamp = DateTime.now().toIso8601String().substring(0, 10);
+      final target = await FilePicker.saveFile(
+        dialogTitle:
+            'Persönliche Bibliotheksdaten sichern (enthält private Daten)',
+        fileName: 'fundus-sicherung-$stamp.zip',
+      );
+      if (target == null || !mounted) return;
       await backups.manual(
         vault,
         File(target),

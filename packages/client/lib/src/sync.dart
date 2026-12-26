@@ -1,3 +1,6 @@
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
 import 'package:fundus_core/fundus_core.dart';
 
 import 'remote_client.dart';
@@ -64,15 +67,25 @@ final class SyncReport {
       return 'Abgleich fehlgeschlagen: ${failures.first}';
     }
     if (skipped > 0 && !changedAnything) {
-      return '$skipped Werke nicht abgeglichen.';
+      return skipped == 1
+          ? 'Ein Werk nicht abgeglichen.'
+          : '$skipped Werke nicht abgeglichen.';
     }
     if (!changedAnything) return 'Nichts zu tun — alles war schon gleich.';
     final parts = <String>[
-      if (pulledProgress > 0) '$pulledProgress Stände geholt',
-      if (pushedProgress > 0) '$pushedProgress Stände gesendet',
-      if (pulledMarks > 0) '$pulledMarks Marken geholt',
+      if (pulledProgress > 0)
+        pulledProgress == 1
+            ? '1 Stand geholt'
+            : '$pulledProgress Stände geholt',
+      if (pushedProgress > 0)
+        pushedProgress == 1
+            ? '1 Stand gesendet'
+            : '$pushedProgress Stände gesendet',
+      if (pulledMarks > 0)
+        pulledMarks == 1 ? '1 Marke geholt' : '$pulledMarks Marken geholt',
       if (skipped > 0) '$skipped übersprungen',
-      if (pushedMarks > 0) '$pushedMarks Marken gesendet',
+      if (pushedMarks > 0)
+        pushedMarks == 1 ? '1 Marke gesendet' : '$pushedMarks Marken gesendet',
     ];
     final tail = failures.isEmpty ? '' : ' · ${failures.length} Fehler';
     return '${parts.join(', ')}$tail';
@@ -121,6 +134,7 @@ final class FundusSync {
     this.deviceName = '',
     this.peerName = '',
     this.baseline = const SyncBaseline({}),
+    this.inlineMarks = const {},
     this.checkpointConfirmationsRequired = const {},
   }) : _agreed = Map.of(baseline.marks);
 
@@ -129,6 +143,7 @@ final class FundusSync {
   final SyncBaseline baseline;
   final Map<String, String> _agreed;
   Map<String, String> _titles = const {};
+  final Map<String, RemoteAnnotations> inlineMarks;
   final Set<String> checkpointConfirmationsRequired;
   final Map<String, LibraryPlaybackProgress> _confirmed = {};
 
@@ -149,7 +164,11 @@ final class FundusSync {
   final String peerName;
 
   /// Reconciles every work of the local vault.
-  Future<SyncReport> run({Iterable<String>? workIds}) async {
+  Future<SyncReport> run({
+    Iterable<String>? workIds,
+    bool marksOnly = false,
+    Map<String, ({String? position, String? marks})>? localSignatures,
+  }) async {
     if (library.isReadOnly || !library.isPrimaryProfile) {
       throw const FundusRemoteException(
         'Abgleich nur im beschreibbaren Standardprofil möglich.',
@@ -164,9 +183,69 @@ final class FundusSync {
       ids = workIds.toList(growable: false);
       _titles = library.workTitles(ids);
     }
+    final remote = client.remoteSignatures;
+    final positionsEqual = <String>{}, marksEqual = <String>{};
+    final initial = <String>[];
+    if (remote != null && localSignatures != null) {
+      for (final id in ids) {
+        final here = localSignatures[id], there = remote[id];
+        if (here?.marks == there?.marks) marksEqual.add(id);
+        if (checkpointConfirmationsRequired.contains(id)) continue;
+        if (here?.position == there?.position) {
+          positionsEqual.add(id);
+          if (here?.position != null && !baseline.marks.containsKey(id)) {
+            final mine = library.loadProgress(id);
+            if (mine != null) _remember(id, mine);
+          }
+        } else if (there?.position == null &&
+            client.supportsBatch &&
+            marksEqual.contains(id)) {
+          initial.add(id);
+        }
+      }
+      if (initial.length > 1) {
+        for (var start = 0; start < initial.length; start += 25) {
+          final rows = [
+            for (final id in initial.skip(start).take(25))
+              ?library.loadProgress(id),
+          ];
+          if (rows.isEmpty) continue;
+          final saved = await client.sendNewProgress(
+            libraryId,
+            rows,
+            deviceId,
+            deviceName,
+          );
+          for (final row in rows) {
+            positionsEqual.add(row.workId);
+            final accepted = saved[row.workId];
+            if (accepted == null || !_samePlace(row, accepted)) {
+              await _preserveConcurrent(row.workId);
+              report = report._add(
+                failure: 'Stand nicht bestätigt. Bitte erneut vergleichen.',
+                entry: _entry(row.workId, SyncDecision.failed),
+              );
+              continue;
+            }
+            report = report._add(
+              pushedProgress: 1,
+              entry: _entry(row.workId, SyncDecision.pushed, mine: row),
+            );
+          }
+        }
+      }
+    }
     for (final workId in ids) {
+      if (positionsEqual.contains(workId) && marksEqual.contains(workId)) {
+        continue;
+      }
       try {
-        report = await _syncWork(workId, report);
+        report = await _syncWork(
+          workId,
+          report,
+          position: !marksOnly && !positionsEqual.contains(workId),
+          marks: !marksEqual.contains(workId),
+        );
       } on FundusRemoteException catch (error) {
         // One work that cannot be reconciled must not stop the rest; a
         // library where the other side is missing half the works would
@@ -212,8 +291,14 @@ final class FundusSync {
     );
   }
 
-  Future<SyncReport> _syncWork(String workId, SyncReport report) async {
-    final result = await _syncProgress(workId, report);
+  Future<SyncReport> _syncWork(
+    String workId,
+    SyncReport report, {
+    required bool position,
+    required bool marks,
+  }) async {
+    final result = position ? await _syncProgress(workId, report) : report;
+    if (!marks) return result;
     try {
       return await _syncMarks(workId, result);
     } on FundusRemoteException catch (error) {
@@ -247,7 +332,7 @@ final class FundusSync {
 
     if (theirs == null) {
       if (mine == null) return report;
-      await _push(workId, mine);
+      await _push(workId, mine, expectedRevision: 0);
       return report._add(
         pushedProgress: 1,
         entry: _entry(workId, SyncDecision.pushed, mine: mine),
@@ -268,7 +353,7 @@ final class FundusSync {
       if (checkpointConfirmationsRequired.contains(workId) &&
           mine.checkpoint &&
           mine.deviceId == deviceId) {
-        await _push(workId, mine);
+        await _push(workId, mine, expectedRevision: theirs.revision);
         _remember(workId, mine);
         return report._add(
           pushedProgress: 1,
@@ -307,7 +392,7 @@ final class FundusSync {
         );
       }
       _keepAsQuestion(workId, theirs);
-      await _push(workId, mine);
+      await _push(workId, mine, expectedRevision: theirs.revision);
       return report._add(
         pushedProgress: 1,
         entry: _entry(workId, SyncDecision.pushed, mine: mine, theirs: theirs),
@@ -326,7 +411,7 @@ final class FundusSync {
       );
     }
     if (!theirsMoved) {
-      await _push(workId, mine);
+      await _push(workId, mine, expectedRevision: theirs.revision);
       return report._add(
         pushedProgress: 1,
         entry: _entry(workId, SyncDecision.pushed, mine: mine, theirs: theirs),
@@ -524,6 +609,18 @@ final class FundusSync {
     );
   }
 
+  Future<void> _preserveConcurrent(String workId) async {
+    try {
+      final latest = await client.progress(libraryId, workId);
+      final mine = library.loadProgress(workId);
+      if (latest != null && mine != null && !_samePlace(mine, latest)) {
+        _keepAsQuestion(workId, latest);
+      }
+    } on FundusRemoteException {
+      // The unconfirmed write remains pending for the next reconciliation.
+    }
+  }
+
   Future<int?> _push(
     String workId,
     LibraryPlaybackProgress mine, {
@@ -533,21 +630,50 @@ final class FundusSync {
         checkpointConfirmationsRequired.contains(workId) &&
         mine.checkpoint &&
         mine.deviceId == deviceId;
-    final acknowledged = await client.saveProgress(
-      libraryId: libraryId,
-      workId: workId,
-      fileId: mine.fileId ?? '',
-      position: mine.position,
-      finished: mine.finished,
-      deviceId: deviceId,
-      deviceName: deviceName,
-      updatedAt: mine.updatedAt,
-      checkpoint: mine.checkpoint,
-      confirmCheckpoint: confirm,
-      expectedRevision: expectedRevision,
-    );
+    final RemoteProgress? acknowledged;
+    try {
+      acknowledged = await client.saveProgress(
+        operationId: sha256
+            .convert(
+              utf8.encode(
+                jsonEncode([
+                  deviceId,
+                  libraryId,
+                  workId,
+                  mine.operationId,
+                  mine.revision,
+                  mine.updatedAt.millisecondsSinceEpoch,
+                  expectedRevision,
+                  confirm,
+                ]),
+              ),
+            )
+            .toString(),
+        libraryId: libraryId,
+        workId: workId,
+        fileId: mine.fileId ?? '',
+        position: mine.position,
+        finished: mine.finished,
+        deviceId: deviceId,
+        deviceName: deviceName,
+        updatedAt: mine.updatedAt,
+        checkpoint: mine.checkpoint,
+        confirmCheckpoint: confirm,
+        expectedRevision: expectedRevision,
+      );
+    } on FundusRemoteException catch (error) {
+      if (error.statusCode == 409) await _preserveConcurrent(workId);
+      rethrow;
+    }
+    if (acknowledged == null ||
+        acknowledged.workId != workId ||
+        !_samePlace(mine, acknowledged)) {
+      throw const FundusRemoteException(
+        'Stand nicht bestätigt. Bitte erneut vergleichen.',
+        statusCode: 409,
+      );
+    }
     if (confirm &&
-        acknowledged != null &&
         acknowledged.checkpointPersisted &&
         acknowledged.checkpoint &&
         acknowledged.deviceId == deviceId &&
@@ -556,83 +682,117 @@ final class FundusSync {
         _samePlace(mine, acknowledged)) {
       _confirmed[workId] = mine;
     }
-    return acknowledged?.revision;
+    // A legacy peer may confirm the position without guaranteeing a
+    // portable checkpoint. Only _confirmed grants cleanup permission.
+    return acknowledged.revision;
   }
 
   Future<SyncReport> _syncMarks(String workId, SyncReport report) async {
     final mine = library.loadAnnotations(workId);
-    final theirs = await client.annotations(libraryId, workId);
+    final theirs =
+        inlineMarks[workId] ?? await client.annotations(libraryId, workId);
 
     var result = report;
 
-    // Marks add up. A bookmark made on the phone belongs on the desktop too,
-    // and neither side deleting is inferred from absence — that would erase a
-    // mark made while the other device was switched off.
-    final myBookmarks = {
-      for (final bookmark in mine.bookmarks) _fingerprintOf(bookmark),
-    };
-    for (final bookmark in theirs.bookmarks) {
-      if (myBookmarks.contains(bookmark.fingerprint)) continue;
-      if (library.isReadOnly) break;
-      await library.addMediaBookmark(
-        workId: workId,
-        fileId: bookmark.fileId ?? '',
-        position: bookmark.position,
-        label: bookmark.label,
-        note: bookmark.note,
+    // Never infer deletion from absence. A tombstone is valid only for the
+    // exact version that was removed, so a concurrent edit survives.
+    if (!theirs.supportsMarkIds && mine.deletedMarks.isNotEmpty) {
+      throw const FundusRemoteException(
+        'Bitte die Gegenstelle für gelöschte Marken aktualisieren.',
+        statusCode: 409,
       );
+    }
+    final remoteMarks = {
+      for (final mark in [...theirs.bookmarks, ...theirs.highlights])
+        mark.id: mark,
+    };
+    const conflict = FundusRemoteException(
+      'Marke auf beiden Geräten unterschiedlich geändert. Bitte prüfen.',
+      statusCode: 409,
+    );
+    for (final item in theirs.deletedMarks.entries) {
+      if (mine.deletedMarks.containsKey(item.key)) continue;
+      if (!await library.applyMarkDeletion(workId, item.key, item.value)) {
+        throw conflict;
+      }
       result = result._add(pulledMarks: 1);
     }
-
-    final theirBookmarks = {
-      for (final bookmark in theirs.bookmarks) bookmark.fingerprint,
+    for (final item in mine.deletedMarks.entries) {
+      if (theirs.deletedMarks.containsKey(item.key)) continue;
+      final other = remoteMarks[item.key];
+      if (other != null && other.fingerprint != item.value) throw conflict;
+      await client.removeMark(libraryId, workId, item.key, item.value);
+      result = result._add(pushedMarks: 1);
+    }
+    final localMarks = {
+      for (final b in mine.bookmarks) b.id: _fingerprintOf(b),
+      for (final h in mine.highlights) h.id: _fingerprintOfHighlight(h),
     };
-    for (final bookmark in mine.bookmarks) {
-      if (theirBookmarks.contains(_fingerprintOf(bookmark))) continue;
+    final legacyLocal = localMarks.values.toSet();
+    final legacyRemote = remoteMarks.values.map((m) => m.fingerprint).toSet();
+    for (final mark in remoteMarks.values) {
+      if (mine.deletedMarks.containsKey(mark.id)) continue;
+      if (localMarks.containsKey(mark.id)) {
+        if (localMarks[mark.id] != mark.fingerprint) throw conflict;
+        continue;
+      }
+      if (!theirs.supportsMarkIds && legacyLocal.contains(mark.fingerprint)) {
+        continue;
+      }
+      final id = theirs.supportsMarkIds ? mark.id : null;
+      if (id != null && !library.canInsertMark(id)) throw conflict;
+      if (mark.quote == null) {
+        await library.addMediaBookmark(
+          workId: workId,
+          id: id,
+          createdAt: mark.createdAt,
+          fileId: mark.fileId ?? '',
+          position: mark.position,
+          label: mark.label,
+          note: mark.note,
+        );
+      } else {
+        await library.addTextHighlight(
+          workId: workId,
+          id: id,
+          createdAt: mark.createdAt,
+          fileId: mark.fileId ?? '',
+          position: mark.position,
+          quote: mark.quote!,
+          color: mark.color ?? '#FFF176',
+          note: mark.note,
+        );
+      }
+      result = result._add(pulledMarks: 1);
+    }
+    bool send(String id) =>
+        !theirs.deletedMarks.containsKey(id) &&
+        !remoteMarks.containsKey(id) &&
+        (theirs.supportsMarkIds || !legacyRemote.contains(localMarks[id]));
+    for (final b in mine.bookmarks.where((b) => send(b.id))) {
       await client.saveBookmark(
         libraryId: libraryId,
         workId: workId,
-        fileId: bookmark.fileId ?? '',
-        position: bookmark.mediaPosition,
-        label: bookmark.label,
-        note: bookmark.note,
+        id: b.id,
+        createdAt: b.createdAt,
+        fileId: b.fileId ?? '',
+        position: b.mediaPosition,
+        label: b.label,
+        note: b.note,
       );
       result = result._add(pushedMarks: 1);
     }
-
-    final myHighlights = {
-      for (final highlight in mine.highlights)
-        _fingerprintOfHighlight(highlight),
-    };
-    for (final highlight in theirs.highlights) {
-      if (myHighlights.contains(highlight.fingerprint)) continue;
-      if (library.isReadOnly) break;
-      await library.addTextHighlight(
-        workId: workId,
-        fileId: highlight.fileId ?? '',
-        position: highlight.position,
-        quote: highlight.quote ?? '',
-        color: highlight.color ?? '#FFF176',
-        note: highlight.note,
-      );
-      result = result._add(pulledMarks: 1);
-    }
-
-    final theirHighlights = {
-      for (final highlight in theirs.highlights) highlight.fingerprint,
-    };
-    for (final highlight in mine.highlights) {
-      if (theirHighlights.contains(_fingerprintOfHighlight(highlight))) {
-        continue;
-      }
+    for (final h in mine.highlights.where((h) => send(h.id))) {
       await client.saveHighlight(
         libraryId: libraryId,
         workId: workId,
-        fileId: highlight.fileId ?? '',
-        position: highlight.mediaPosition,
-        quote: highlight.quote,
-        color: highlight.color,
-        note: highlight.note,
+        id: h.id,
+        createdAt: h.createdAt,
+        fileId: h.fileId ?? '',
+        position: h.mediaPosition,
+        quote: h.quote,
+        color: h.color,
+        note: h.note,
       );
       result = result._add(pushedMarks: 1);
     }
@@ -641,7 +801,10 @@ final class FundusSync {
     final remoteNotes = {for (final n in theirs.notes) n.id: n};
     if (!library.isReadOnly) {
       for (final note in theirs.notes) {
-        if (localNotes.containsKey(note.id)) continue;
+        if (localNotes.containsKey(note.id)) {
+          if (localNotes[note.id]!.markdown != note.markdown) throw conflict;
+          continue;
+        }
         await library.saveWorkNote(
           workId,
           note.markdown,
@@ -739,6 +902,8 @@ final class FundusSync {
     id: bookmark.id,
     fileId: bookmark.fileId,
     position: bookmark.mediaPosition,
+    label: bookmark.label,
+    note: bookmark.note,
   ).fingerprint;
 
   static String _fingerprintOfHighlight(LibraryHighlight highlight) =>
@@ -747,5 +912,7 @@ final class FundusSync {
         fileId: highlight.fileId,
         position: highlight.mediaPosition,
         quote: highlight.quote,
+        note: highlight.note,
+        color: highlight.color,
       ).fingerprint;
 }

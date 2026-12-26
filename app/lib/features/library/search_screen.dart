@@ -130,9 +130,7 @@ class _SearchScreenState extends State<SearchScreen> {
         if (query.isEmpty)
           Expanded(child: _Shelves(stage: stage))
         else if (_contents)
-          Expanded(
-            child: ContentResults(key: ValueKey(query), query: query),
-          )
+          Expanded(child: ContentResults(query: query))
         else if (hits.isEmpty)
           Expanded(
             child: FundusEmptyState(

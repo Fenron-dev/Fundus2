@@ -33,6 +33,11 @@ import '../video/video_metadata.dart';
 part 'schema_migrations.dart';
 part 'schema_tables.dart';
 
+/// The row changed after it was read by the caller.
+final class ProgressChanged implements Exception {
+  const ProgressChanged();
+}
+
 void _probeFileWorker(({String path, SendPort replyTo}) request) {
   Database? database;
   var healthy = false;
@@ -273,7 +278,7 @@ final class FundusDatabase {
   // Fixed for the lifetime of the connection, including delayed writes.
   final String profileId;
 
-  static const schemaVersion = 29;
+  static const schemaVersion = 30;
 
   /// How much progress history one work keeps.
   ///
@@ -3019,17 +3024,60 @@ final class FundusDatabase {
     ];
   }
 
+  String personalHead({required bool protected}) {
+    int latest(String table, String key) {
+      if (!tableExists(table)) return 0;
+      final rows = _database.select(
+        '''SELECT r.$key AS n FROM $table r
+      JOIN works w ON w.id=r.work_id WHERE r.user_id=fundus_user() AND w.source_id='local'
+      AND (? OR COALESCE(json_extract(w.metadata_json,'\$.content_sensitivity'),'')!='adult_explicit')
+      ORDER BY r.$key DESC LIMIT 1''',
+        [protected ? 1 : 0],
+      );
+      return rows.isEmpty ? 0 : rows.single['n'] as int;
+    }
+
+    return "${latest('progress_revisions', 'id')}:${latest('annotation_changes', 'revision')}";
+  }
+
+  // Local readers also need mirrored works. Server pages must restrict the
+  // result before applying LIMIT, including their cursor and more flag.
+  String _pageVisibility(bool? includeProtected) {
+    if (includeProtected == null) return '';
+    final filter = includeProtected
+        ? ''
+        : "AND COALESCE(json_extract(w.metadata_json,'\$.content_sensitivity'),'')!='adult_explicit'";
+    return "AND EXISTS (SELECT 1 FROM works w WHERE w.id=r.work_id AND w.source_id='local' $filter)";
+  }
+
+  List<({int cursor, String workId})> annotationPage(
+    int after, {
+    int limit = 26,
+    bool? includeProtected,
+  }) {
+    if (!tableExists('annotation_changes')) return [];
+    return [
+      for (final r in _database.select(
+        'SELECT revision,work_id FROM annotation_changes r WHERE user_id=fundus_user() AND revision>? '
+        '${_pageVisibility(includeProtected)} ORDER BY revision LIMIT ?',
+        [after, limit],
+      ))
+        (cursor: r['revision'] as int, workId: r['work_id'] as String),
+    ];
+  }
+
   /// The revision row ID is monotonic even for offline writes that arrive
   /// with old timestamps. Pruning always retains each work's latest revision.
   List<({int cursor, String workId, DateTime updatedAt})> progressPage(
     int after, {
     int limit = 25,
+    bool? includeProtected,
   }) {
     final rows = _database.select(
       '''
       SELECT r.id AS cursor, p.work_id, p.updated_at FROM progress_revisions r
       JOIN progress p ON p.work_id=r.work_id AND p.user_id=r.user_id AND p.revision=r.revision
-      WHERE r.user_id=fundus_user() AND r.id>? ORDER BY r.id LIMIT ?
+      WHERE r.user_id=fundus_user() AND r.id>? ${_pageVisibility(includeProtected)} ORDER BY r.id LIMIT ?
     ''',
       [after, limit],
     );
@@ -3077,6 +3125,47 @@ final class FundusDatabase {
     return result;
   }
 
+  /// Portable semantic markers, independent of each database's row ids and
+  /// local receipt metadata. Never expose these before visibility filtering.
+  Map<String, ({String? position, String? marks})> syncSignatures() {
+    final positions = <String, String>{};
+    final marks = <String, List<String>>{};
+    String digest(Object value) => sha256
+        .convert(utf8.encode(jsonEncode(value)))
+        .toString()
+        .substring(0, 32);
+    for (final row in _database.select('''SELECT work_id,file_id,position_kind,
+      position_schema_version,numeric_value,position_key,chapter_id,element_id,scroll_offset,finished
+      FROM progress WHERE user_id=fundus_user()''')) {
+      positions[row['work_id'] as String] = digest(row.values.toList());
+    }
+    for (final entry in const {
+      'bookmarks': 'id,file_id,position_key,label,note,quote,color',
+      'notes': 'id,markdown',
+      'ratings': 'file_id,value,updated_at',
+      'rating_deletions': 'file_key,updated_at',
+      // A deletion on both sides agrees even if different edits preceded it.
+      // Keep the original fingerprint locally for peers that still have a copy.
+      'deleted_marks': 'mark_id',
+    }.entries) {
+      if (!tableExists(entry.key)) continue;
+      for (final row in _database.select(
+        'SELECT work_id,${entry.value} FROM ${entry.key} WHERE user_id=fundus_user()',
+      )) {
+        if (row['work_id'] case final String id) {
+          (marks[id] ??= []).add(jsonEncode([entry.key, ...row.values]));
+        }
+      }
+    }
+    return {
+      for (final id in {...positions.keys, ...marks.keys})
+        id: (
+          position: positions[id],
+          marks: marks[id] == null ? null : digest(marks[id]!..sort()),
+        ),
+    };
+  }
+
   Map<String, String> syncDigests() {
     final items = <String, List<String>>{};
     for (final table in [
@@ -3085,6 +3174,7 @@ final class FundusDatabase {
       'notes',
       'ratings',
       'rating_deletions',
+      'deleted_marks',
     ]) {
       if (!tableExists(table)) continue;
       for (final row in _database.select(
@@ -3121,6 +3211,14 @@ final class FundusDatabase {
     return result;
   }
 
+  Set<String> annotationWorkIds() => {
+    for (final row in _database.select(
+      'SELECT work_id FROM notes WHERE user_id=fundus_user() '
+      'UNION SELECT work_id FROM bookmarks WHERE user_id=fundus_user()',
+    ))
+      if (row['work_id'] case final String id) id,
+  };
+
   Set<String> worksWorthSyncing({String? userId}) {
     userId ??= profileId;
     final found = <String>{};
@@ -3143,7 +3241,7 @@ final class FundusDatabase {
       userId,
     ]);
     collect('SELECT DISTINCT work_id FROM work_tags');
-    for (final table in ['ratings', 'rating_deletions']) {
+    for (final table in ['ratings', 'rating_deletions', 'deleted_marks']) {
       if (tableExists(table)) {
         collect('SELECT DISTINCT work_id FROM $table WHERE user_id = ?', [
           userId,
@@ -3330,6 +3428,7 @@ final class FundusDatabase {
     required String operationId,
     DateTime? updatedAt,
     bool checkpoint = false,
+    int? expectedRevision,
   }) {
     return transaction(() {
       final processed = _database.select(
@@ -3345,6 +3444,10 @@ final class FundusDatabase {
             ));
       }
       final stored = loadProgress(workId);
+      if (expectedRevision != null &&
+          expectedRevision != (stored?.revision ?? 0)) {
+        throw const ProgressChanged();
+      }
       final revision = (stored?.revision ?? 0) + 1;
       // Wann jemand zuletzt an diesem Werk war, ist eine Eigenschaft des
       // Standes, nicht des Schreibvorgangs. Kommt er von einem anderen Gerät,
@@ -3836,6 +3939,11 @@ final class FundusDatabase {
     );
   }
 
+  bool isLocalFilePath(String path) => _database.select(
+    'SELECT 1 FROM files WHERE source_id = ? AND path = ? LIMIT 1',
+    [localSourceId, path],
+  ).isNotEmpty;
+
   String? workSourcePath(String workId) {
     final rows = _database.select(
       'SELECT source_path FROM works WHERE id = ?',
@@ -4199,6 +4307,14 @@ final class FundusDatabase {
           )
         : const <Row>[];
     return WorkAnnotations(
+      deletedMarks: {
+        if (tableExists('deleted_marks'))
+          for (final row in _database.select(
+            'SELECT mark_id,version FROM deleted_marks WHERE work_id=? AND user_id=fundus_user()',
+            [workId],
+          ))
+            row['mark_id'] as String: row['version'] as String,
+      },
       tags: tagRows.map((row) => row['name'] as String).toList(growable: false),
       note: noteRows.isEmpty ? '' : noteRows.first['markdown'] as String,
       notes: noteRows
@@ -4487,10 +4603,12 @@ final class FundusDatabase {
     var bookmarkId = id ?? FundusId.generate();
     if (id != null) {
       final existing = _database.select(
-        'SELECT work_id FROM bookmarks WHERE id = ?',
+        'SELECT work_id,user_id FROM bookmarks WHERE id = ?',
         [id],
       );
-      if (existing.isNotEmpty && existing.first['work_id'] != workId) {
+      if (existing.isNotEmpty &&
+          (existing.first['work_id'] != workId ||
+              existing.first['user_id'] != profileId)) {
         bookmarkId = FundusId.generate();
       }
     }
@@ -4534,11 +4652,179 @@ final class FundusDatabase {
     return bookmark;
   }
 
-  void deleteBookmark(String workId, String bookmarkId) => _database.execute(
-    'DELETE FROM bookmarks WHERE id = ? AND work_id = ? AND user_id = ? '
-    'AND quote IS NULL',
-    [bookmarkId, workId, profileId],
-  );
+  List<({String id, String text, DateTime deletedAt})> recoverableMarks(
+    String workId,
+  ) {
+    if (!tableExists('deleted_marks')) return [];
+    final marks = <({String id, String text, DateTime deletedAt})>[];
+    for (final row in _database.select(
+      'SELECT mark_id,snapshot,deleted_at FROM deleted_marks '
+      'WHERE work_id=? AND user_id=fundus_user() AND snapshot IS NOT NULL ORDER BY deleted_at DESC',
+      [workId],
+    )) {
+      final data = jsonDecode(row['snapshot'] as String) as Map;
+      marks.add((
+        id: row['mark_id'] as String,
+        text: (data['label'] ?? data['quote'] ?? data['note'] ?? 'Lesezeichen')
+            .toString(),
+        deletedAt: DateTime.fromMillisecondsSinceEpoch(
+          row['deleted_at'] as int,
+        ),
+      ));
+    }
+    return marks;
+  }
+
+  /// Restore under a new ID so the old deletion remains valid offline.
+  String recoverMark(String workId, String id) => transaction(() {
+    final row = _database.select(
+      'SELECT snapshot FROM deleted_marks WHERE work_id=? '
+      'AND mark_id=? AND user_id=fundus_user() AND snapshot IS NOT NULL',
+      [workId, id],
+    ).single;
+    final data = jsonDecode(row['snapshot'] as String) as Map;
+    final position = MediaPosition.fromJson(
+      jsonDecode(data['position_key'] as String) as Map<String, dynamic>,
+    );
+    final file = data['file_id'] as String;
+    if (_database.select(
+      "SELECT 1 FROM work_files WHERE work_id=? AND file_id=? AND role='content'",
+      [workId, file],
+    ).isEmpty) {
+      throw StateError('Die zugehörige Datei fehlt.');
+    }
+    final result = data['quote'] == null
+        ? addMediaBookmark(
+            workId: workId,
+            fileId: file,
+            mediaPosition: position,
+            note: data['note'] as String?,
+            label: data['label'] as String?,
+          ).id
+        : addTextHighlight(
+            workId: workId,
+            fileId: file,
+            mediaPosition: position,
+            note: data['note'] as String?,
+            quote: data['quote'] as String,
+            color: data['color'] as String? ?? '#FFF176',
+          ).id;
+    _database.execute(
+      'UPDATE deleted_marks SET snapshot=NULL WHERE work_id=? AND mark_id=? AND user_id=fundus_user()',
+      [workId, id],
+    );
+    return result;
+  });
+
+  bool resolveMarkConflict(
+    MarkConflict conflict, {
+    required bool keep,
+  }) => transaction(() {
+    final c = conflict;
+    final here = loadAnnotations(c.workId);
+    if ((c.localDeleted ? here.deletedMarks[c.id] : here.versionOf(c.id)) !=
+        c.localVersion) {
+      return false;
+    }
+    if (!c.localDeleted) {
+      if (!c.remoteDeleted && !keep) return false;
+      if (keep) {
+        // Preserve the local version under a fresh identity. The next sync
+        // imports the peer's version or its tombstone at the original ID.
+        _database.execute(
+          'UPDATE bookmarks SET id=? WHERE work_id=? AND id=? AND user_id=fundus_user()',
+          [FundusId.generate(), c.workId, c.id],
+        );
+        return true;
+      }
+      return applyMarkDeletion(c.workId, c.id, expected: c.localVersion);
+    }
+    if (c.remoteDeleted) return false;
+    if (keep) {
+      final file = c.bookmark?.fileId ?? c.highlight?.fileId;
+      if (file == null ||
+          _database.select(
+            "SELECT 1 FROM work_files WHERE work_id=? AND file_id=? AND role='content'",
+            [c.workId, file],
+          ).isEmpty) {
+        return false;
+      }
+      if (c.bookmark case final b?) {
+        addMediaBookmark(
+          workId: c.workId,
+          fileId: file,
+          mediaPosition: b.mediaPosition,
+          label: b.label,
+          note: b.note,
+          createdAt: b.createdAt,
+        );
+      } else if (c.highlight case final h?) {
+        addTextHighlight(
+          workId: c.workId,
+          fileId: file,
+          mediaPosition: h.mediaPosition,
+          quote: h.quote,
+          color: h.color,
+          note: h.note,
+          createdAt: h.createdAt,
+        );
+      } else {
+        return false;
+      }
+    }
+    // Only authorize deletion of the remote version the user just saw.
+    _database.execute(
+      'UPDATE deleted_marks SET version=? WHERE work_id=? AND mark_id=? AND user_id=fundus_user()',
+      [c.remoteVersion, c.workId, c.id],
+    );
+    return true;
+  });
+
+  bool applyMarkDeletion(
+    String workId,
+    String id, {
+    String? expected,
+    bool? highlight,
+  }) => transaction(() {
+    final current = loadAnnotations(workId);
+    final actual = current.versionOf(id);
+    if (expected != null && actual != null && actual != expected) return false;
+    if (current.deletedMarks.containsKey(id)) {
+      return current.deletedMarks[id] == (expected ?? current.deletedMarks[id]);
+    }
+    if (actual == null && expected == null) return false;
+    final row = _database.select(
+      'SELECT file_id,position_key,label,quote,color,note FROM bookmarks '
+      'WHERE id=? AND work_id=? AND user_id=fundus_user()',
+      [id, workId],
+    ).firstOrNull;
+    if (highlight != null && (row?['quote'] != null) != highlight) return false;
+    _database.execute(
+      'INSERT INTO deleted_marks(work_id,user_id,mark_id,version,deleted_at,snapshot) '
+      'VALUES(?,fundus_user(),?,?,?,?)',
+      [
+        workId,
+        id,
+        actual ?? expected,
+        DateTime.now().toUtc().millisecondsSinceEpoch,
+        row == null ? null : jsonEncode(Map<String, Object?>.from(row)),
+      ],
+    );
+    _database.execute(
+      'DELETE FROM bookmarks WHERE work_id=? AND user_id=fundus_user() AND id=?',
+      [workId, id],
+    );
+    return true;
+  });
+
+  bool canInsertMark(String id) => _database.select(
+    'SELECT 1 FROM bookmarks WHERE id=? UNION ALL SELECT 1 FROM deleted_marks WHERE mark_id=? LIMIT 1',
+    [id, id],
+  ).isEmpty;
+
+  void deleteBookmark(String workId, String bookmarkId) {
+    applyMarkDeletion(workId, bookmarkId, highlight: false);
+  }
 
   LibraryHighlight addTextHighlight({
     String? id,
@@ -4584,11 +4870,9 @@ final class FundusDatabase {
     return highlight;
   }
 
-  void deleteHighlight(String workId, String highlightId) => _database.execute(
-    'DELETE FROM bookmarks WHERE id = ? AND work_id = ? AND user_id = ? '
-    'AND quote IS NOT NULL',
-    [highlightId, workId, profileId],
-  );
+  void deleteHighlight(String workId, String highlightId) {
+    applyMarkDeletion(workId, highlightId, highlight: true);
+  }
 
   /// Size and modification time of every file this vault has indexed.
   ///
@@ -5730,6 +6014,33 @@ final class FundusDatabase {
   /// anzuzeigen wäre schlechter als das Falsche.
   static const _keepsEveryFile =
       "('image', 'photo', 'ttrpg_product', 'document', 'archive')";
+
+  /// One lightweight projection per page. Content search doesn't need
+  /// technical metadata, episode parsing, cover lookups or subtitle matching.
+  List<({String workId, String fileId, String title, String? path})>
+  searchFiles(List<String> ids) {
+    if (ids.isEmpty) return [];
+    final rows = _database.select('''
+      SELECT wf.work_id,f.id,f.filename, f.path,f.source_id,f.offline_path
+      FROM work_files wf CROSS JOIN files f ON f.id=wf.file_id
+      CROSS JOIN works w ON w.id=wf.work_id
+      WHERE wf.work_id IN (${List.filled(ids.length, '?').join(',')})
+        AND wf.role='content' AND f.status='available'
+        AND substr(f.filename,1,2)<>'._' AND $_notTheCover
+      ORDER BY wf.work_id,wf.position,f.filename COLLATE NOCASE
+    ''', ids);
+    return [
+      for (final r in rows)
+        (
+          workId: r['work_id'] as String,
+          fileId: r['id'] as String,
+          title: r['filename'] as String,
+          path:
+              r['offline_path'] as String? ??
+              (r['source_id'] == localSourceId ? r['path'] as String : null),
+        ),
+    ];
+  }
 
   static const _notTheCover =
       """

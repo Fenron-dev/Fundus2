@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:io';
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:fundus_client/fundus_client.dart';
 import 'package:fundus_core/fundus_core.dart';
@@ -46,6 +49,7 @@ class SyncController extends ChangeNotifier {
   bool get isBusy => _busy;
   String? get failure => _failure;
   List<PeerConnection> get peers => settings.peers;
+  List<PeerConnection> get syncPeers => peers.where((p) => !p.isGuest).toList();
   VoidCallback? onCheckpointsConfirmed;
 
   Set<String> _confirmationTargets(
@@ -114,6 +118,12 @@ class SyncController extends ChangeNotifier {
         deviceId: settings.deviceKey,
         deviceName: settings.deviceName,
       );
+      if (result.token.startsWith('guest.') &&
+          peers.any((p) => p.serverId == result.serverId && !p.isGuest)) {
+        throw const FundusRemoteException(
+          'Für diesen Server besteht bereits eine eigene Kopplung. Gastzugang auf einem anderen Gerät verwenden.',
+        );
+      }
       await settings.savePeer(
         PeerConnection(
           serverId: result.serverId,
@@ -164,7 +174,15 @@ class SyncController extends ChangeNotifier {
     String? onlyLibrary,
     Set<String>? onlyWorks,
   }) async {
-    if (_busy) return null;
+    if (peer.isGuest) {
+      _failure = 'Gastzugriff ist schreibgeschützt.';
+      notifyListeners();
+      return null;
+    }
+    if (_busy || _disposed) return null;
+    if (_pullInFlight != null) await _pullInFlight;
+    if (_flushInFlight != null) await _flushInFlight;
+    if (_busy || _disposed) return null;
     final vault = _syncVault;
     if (library.library?.isPrimaryProfile == false ||
         vault?.isReadOnly == true) {
@@ -210,6 +228,9 @@ class SyncController extends ChangeNotifier {
         );
       }
       final before = await vault.syncDigests();
+      final signatures = onlyWorks == null
+          ? await vault.syncSignatures()
+          : null;
       for (final target in targets.entries) {
         if (onlyLibrary != null && target.key != onlyLibrary) continue;
         if (!identical(vault, library.library)) {
@@ -217,8 +238,17 @@ class SyncController extends ChangeNotifier {
         }
         try {
           final id = target.key;
+          final missing = <String>{};
+          final queued = settings.syncState(_queueKey(vault, peer));
           final targetIds = onlyWorks == null
-              ? (await _worthSyncing(vault, peer, client, id)).toList()
+              ? (await _worthSyncing(
+                  vault,
+                  peer,
+                  client,
+                  id,
+                  missing,
+                  signatures!,
+                )).toList()
               : onlyWorks.where((workId) {
                   final work = library.workById(workId);
                   return work != null &&
@@ -229,6 +259,10 @@ class SyncController extends ChangeNotifier {
                                 source.id == work.summary.sourceId,
                           ));
                 }).toList();
+          final focus = focusWork?.call();
+          if (focus != null && targetIds.remove(focus)) {
+            targetIds.insert(0, focus);
+          }
           final report = await FundusSync(
             library: vault,
             client: client,
@@ -242,17 +276,59 @@ class SyncController extends ChangeNotifier {
               peer,
               targetIds,
             ),
-          ).run(workIds: targetIds);
+          ).run(workIds: targetIds, localSignatures: signatures);
+          if (!identical(vault, _syncVault)) {
+            throw const FundusRemoteException('Bibliothek gewechselt.');
+          }
           await _record(vault, peer, report, libraryId: id);
+          if (missing.isNotEmpty) {
+            errors.add(
+              missing.length == 1
+                  ? '${target.value} · Ein Werk fehlt noch im Katalog.'
+                  : '${target.value} · ${missing.length} Werke fehlen noch im Katalog.',
+            );
+          }
+          final receipts = {...before};
+          if (report.pulledMarks > 0 || report.pulledProgress > 0) {
+            final after = await vault.syncDigests();
+            final actual = await vault.syncSignatures();
+            await client.worksWorthSyncing(id);
+            final confirmed = client.remoteSignatures;
+            if (confirmed != null) {
+              for (final work in targetIds) {
+                if (actual[work] != null &&
+                    actual[work] == confirmed[work] &&
+                    after[work] != null) {
+                  receipts[work] = after[work]!;
+                }
+              }
+            }
+          }
           await _saveTransfer(
             vault,
             peer,
             id,
-            before,
+            receipts,
             report: report,
             only: onlyWorks,
+            missing: missing,
             attempted: targetIds.toSet(),
           );
+          if (report.failures.isEmpty &&
+              report.skipped == 0 &&
+              queued.isNotEmpty) {
+            final key = _queueKey(vault, peer);
+            final now = settings.syncState(key);
+            for (final work in targetIds) {
+              final first = queued[work], last = now[work];
+              if (first is Map &&
+                  last is Map &&
+                  first['generation'] == last['generation']) {
+                now.remove(work);
+              }
+            }
+            await _saveSyncState(key, now);
+          }
           reports.add(report);
           if (report.failures.isNotEmpty || report.skipped > 0) {
             errors.add('${target.value} · ${report.summary}');
@@ -271,7 +347,10 @@ class SyncController extends ChangeNotifier {
           }
         }
       }
-      if (identical(vault, library.library)) await library.refreshAsync();
+      if (identical(vault, library.library) &&
+          reports.any((r) => r.pulledMarks > 0 || r.pulledProgress > 0)) {
+        await library.refreshAsync();
+      }
     } on FundusRemoteException catch (e) {
       errors.add(e.message);
     } on Object catch (e) {
@@ -302,6 +381,7 @@ class SyncController extends ChangeNotifier {
         notifyListeners();
       }
     }
+    if (!_busy && !_disposed) await _flushQueue();
     if (reports.isEmpty) return null;
     return SyncReport.combine([
       ...reports,
@@ -339,7 +419,7 @@ class SyncController extends ChangeNotifier {
     final vault = _syncVault;
     if (vault == null || peers.isEmpty) return null;
     final asked = await Future.wait([
-      for (final peer in peers) _askOne(peer, vault, workId),
+      for (final peer in syncPeers) _askOne(peer, vault, workId),
     ]);
     // Welche Stelle weiter ist, entscheidet nicht die Seitenzahl allein: bei
     // einem Manga fängt jedes Kapitel wieder bei Seite eins an.
@@ -371,15 +451,17 @@ class SyncController extends ChangeNotifier {
   progressEverywhere(String workId) async {
     final vault = _syncVault;
     if (vault == null || peers.isEmpty) return const [];
+    final targets = syncPeers;
     final asked = await Future.wait([
-      for (final peer in peers) _progressForPeer(peer, vault, workId),
+      for (final peer in targets) _progressForPeer(peer, vault, workId),
     ]);
+    if (!identical(vault, _syncVault)) return const [];
     return [
       for (var peerIndex = 0; peerIndex < asked.length; peerIndex++)
         for (final progress in asked[peerIndex])
           (
-            peerName: peerNameForProgress(peers[peerIndex], progress),
-            serverId: peers[peerIndex].serverId,
+            peerName: peerNameForProgress(targets[peerIndex], progress),
+            serverId: targets[peerIndex].serverId,
             progress: progress,
           ),
     ];
@@ -398,7 +480,7 @@ class SyncController extends ChangeNotifier {
     FundusLibrary vault,
     String workId,
   ) {
-    final key = '${peer.serverId}:$workId';
+    final key = '${_deviceKey(vault, peer)}:$workId';
     final cached = _progressCache[key];
     if (cached != null &&
         DateTime.now().difference(cached.at) < const Duration(seconds: 3)) {
@@ -489,68 +571,188 @@ class SyncController extends ChangeNotifier {
     }
   }
 
-  Future<void> pushWork(String workId) async {
-    final vault = _syncVault;
-    if (vault == null ||
-        library.workById(workId) == null ||
-        peers.isEmpty ||
-        _busy) {
-      return;
-    }
-    for (final peer in peers) {
-      final client = _connect(peer);
-      try {
-        final libraryId = await _libraryIdForWork(peer, client, vault, workId);
-        if (libraryId == null) continue;
-        final report = await FundusSync(
-          library: vault,
-          client: client,
-          libraryId: libraryId,
-          deviceId: settings.deviceKey,
-          deviceName: settings.deviceName,
-          peerName: peer.name,
-          baseline: SyncBaseline(await vault.loadSyncBaseline(peer.serverId)),
-          checkpointConfirmationsRequired: _confirmationTargets(vault, peer, [
-            workId,
+  String _deviceKey(FundusLibrary vault, PeerConnection peer) => sha256
+      .convert(
+        utf8.encode(
+          jsonEncode([
+            vault.root.absolute.path,
+            vault.profileKey,
+            peer.serverId,
+            peer.certificateFingerprint,
+            peer.token,
           ]),
-        ).run(workIds: [workId]);
-        await _record(vault, peer, report, libraryId: libraryId);
-      } on Object {
-        // Silence is the right answer here. This runs on the way out of a
-        // player; a machine that is switched off is not news, and the manual
-        // sync says so properly when the person asks.
-      } finally {
-        client.close();
+        ),
+      )
+      .toString();
+
+  int transferRevision = 0;
+  Future<void> _saveSyncState(String key, Map<String, Object?> value) {
+    transferRevision++;
+    return settings.saveSyncState(key, value);
+  }
+
+  String _queueKey(FundusLibrary vault, PeerConnection peer) =>
+      'pending-${_deviceKey(vault, peer)}';
+  bool _sending = false;
+  bool _disposed = false;
+
+  /// Enqueue before debounce. The durable work state in SQLite remains the
+  /// source of truth. A receipt can acknowledge only its own queue generation.
+  Future<void> enqueue(String workId) async {
+    final vault = _syncVault;
+    final work = library.workById(workId);
+    if (vault == null || work == null || vault.isReadOnly) return;
+    final targets = syncPeers;
+    if (targets.isEmpty) return;
+    for (final peer in targets) {
+      final sources = _sources(vault, peer);
+      if (sources.isNotEmpty &&
+          !sources.any((s) => s.id == work.summary.sourceId)) {
+        continue;
       }
+      if (sources.isEmpty &&
+          work.summary.sourceId != FundusDatabase.localSourceId) {
+        continue;
+      }
+      final key = _queueKey(vault, peer);
+      final queue = settings.syncState(key);
+      final old = queue[workId];
+      queue[workId] = {
+        'generation': FundusId.generate(),
+        if (old is Map && old['blocked'] == true) 'blocked': true,
+      };
+      await _saveSyncState(key, queue);
     }
   }
 
-  /// Holt nur, was sich drüben bewegt hat.
-  ///
-  /// Der große Abgleich fragt jedes Werk einzeln — bei zehntausend Werken
-  /// ist das anderthalb Minuten, und deshalb drückte man den Knopf von Hand
-  /// und wartete. Hier wird einmal gefragt, welche Werke einen neuen Stand
-  /// haben, und nur die werden abgeglichen. Das ist billig genug, um von
-  /// selbst zu laufen.
-  ///
-  /// Gibt die Werke zurück, die sich geändert haben — die Oberfläche frischt
-  /// genau diese Zeilen auf, statt die ganze Bibliothek neu zu lesen.
-  /// Wie viele Werke ein Auffrischen höchstens anfasst.
-  ///
-  /// Der Rest kommt in der nächsten Runde. Eine Bibliothek mit hunderten
-  /// angefangenen Werken darf beim ersten Blick nicht hunderte Anfragen
-  /// auslösen — genau das hat den Server zugeschüttet.
+  Future<void> pushWork(String workId) async {
+    await enqueue(workId);
+    await _flushQueue();
+  }
+
+  Future<void>? _flushInFlight;
+  Future<void> _flushQueue() => _flushInFlight ??= _sendQueued().whenComplete(
+    () => _flushInFlight = null,
+  );
+
+  Future<void> _sendQueued() async {
+    final vault = _syncVault;
+    if (vault == null || vault.isReadOnly || _busy || _sending || _disposed) {
+      return;
+    }
+    _sending = true;
+    try {
+      for (final peer in syncPeers) {
+        final key = _queueKey(vault, peer);
+        final queue = settings.syncState(key);
+        if (queue.isEmpty ||
+            queue.values.every((v) => v is Map && v['blocked'] == true)) {
+          continue;
+        }
+        final client = _connect(peer);
+        try {
+          var attempts = 0;
+          Map<String, String>? before;
+          for (final item in queue.entries.toList().reversed) {
+            if (_busy || _disposed || !identical(vault, _syncVault)) return;
+            final state = item.value;
+            final workId = item.key;
+            if (state is! Map ||
+                state['blocked'] == true ||
+                (state['retry'] as int? ?? 0) >
+                    DateTime.now().millisecondsSinceEpoch ||
+                library.workById(workId) == null) {
+              continue;
+            }
+            if (attempts++ >= 25) break;
+            bool ok = false, blocked = false;
+            try {
+              final id = await _libraryIdForWork(peer, client, vault, workId);
+              if (id == null || !identical(vault, _syncVault)) continue;
+              if (settings.syncState(
+                    'pull-${_deviceKey(vault, peer)}:$id',
+                  )['denied'] ==
+                  true) {
+                continue;
+              }
+              before ??= await vault.syncDigests();
+              if (!identical(vault, _syncVault) || _disposed) return;
+              final report = await FundusSync(
+                library: vault,
+                client: client,
+                libraryId: id,
+                deviceId: settings.deviceKey,
+                deviceName: settings.deviceName,
+                peerName: peer.name,
+                baseline: SyncBaseline(
+                  await vault.loadSyncBaseline(peer.serverId),
+                ),
+                checkpointConfirmationsRequired: _confirmationTargets(
+                  vault,
+                  peer,
+                  [workId],
+                ),
+              ).run(workIds: [workId]);
+              if (!identical(vault, _syncVault)) return;
+              await _record(vault, peer, report, libraryId: id);
+              await _saveTransfer(
+                vault,
+                peer,
+                id,
+                before,
+                report: report,
+                only: {workId},
+                attempted: {workId},
+              );
+              ok = report.failures.isEmpty && report.skipped == 0;
+              blocked = client.accessDenied;
+              if (report.pulledMarks > 0 || report.pulledProgress > 0) {
+                library.refreshWork(workId);
+              }
+            } on FundusRemoteException catch (e) {
+              blocked = e.statusCode == 401 || e.statusCode == 403;
+            } on Object {
+              // Keep the entry for a later connection or database recovery.
+            }
+            final current = settings.syncState(key);
+            final queued = current[workId];
+            if (queued is! Map || queued['generation'] != state['generation']) {
+              continue;
+            }
+            if (ok) {
+              current.remove(workId);
+            } else {
+              final tries = ((state['tries'] as int? ?? 0) + 1).clamp(1, 8);
+              current[workId] = {
+                'generation': state['generation'],
+                'tries': tries,
+                'blocked': blocked,
+                'retry':
+                    DateTime.now().millisecondsSinceEpoch + 1000 * (1 << tries),
+              };
+            }
+            await _saveSyncState(key, current);
+            if (blocked) break;
+          }
+        } finally {
+          client.close();
+        }
+      }
+    } finally {
+      _sending = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+
   static const catchUpBatch = 25;
 
-  /// Holt nur, was sich drüben bewegt hat.
-  ///
-  /// Ausdrücklich nur *holen*: kein Zurückschieben, keine Notizen. Der
-  /// vollständige Abgleich schiebt auch — und weil jedes Schieben drüben
-  /// einen neuen Zeitstempel setzt, fand die nächste Runde dieselben Werke
-  /// wieder als „geändert" vor. Das war die Endlosschleife im Protokoll.
-  ///
-  /// Gibt die Werke zurück, die sich geändert haben — die Oberfläche frischt
-  /// genau diese Zeilen auf, statt die ganze Bibliothek neu zu lesen.
+  /// Read bounded pages. Personal annotations use a separate cursor and
+  /// never invoke position reconciliation in the background.
   Future<Set<String>> pullRecent() =>
       _pullInFlight ??= _pullRecent().whenComplete(() => _pullInFlight = null);
 
@@ -559,8 +761,11 @@ class SyncController extends ChangeNotifier {
     if (vault == null || vault.isReadOnly || peers.isEmpty || _busy) {
       return const {};
     }
+    await _flushQueue();
+    if (!identical(vault, _syncVault) || _disposed) return const {};
+    hasMore = false;
     final touched = <String>{};
-    for (final peer in peers) {
+    for (final peer in syncPeers) {
       final client = _connect(peer);
       try {
         final sources = _sources(vault, peer);
@@ -576,38 +781,189 @@ class SyncController extends ChangeNotifier {
           targets.add((key: peer.serverId, libraryId: libraryId));
         }
         for (final target in targets) {
-          final key =
-              '${vault.manifest.libraryId}:${peer.serverId}:${target.libraryId}';
-          final page = await client.progressPage(
-            target.libraryId,
-            _lastPull[key] ?? 0,
-          );
+          final key = 'pull-${_deviceKey(vault, peer)}:${target.libraryId}';
+          final state = settings.syncState(key);
+          if (state['denied'] == true) continue;
+          final page = await client
+              .progressPage(
+                target.libraryId,
+                state['cursor'] as int? ?? 0,
+                epoch: state['epoch'] as String?,
+                afterMarks: state['marks'] as int? ?? 0,
+              )
+              .onError<FundusRemoteException>((error, trace) async {
+                if (error.statusCode == 403) {
+                  await _saveSyncState(key, {...state, 'denied': true});
+                }
+                Error.throwWithStackTrace(error, trace);
+              });
+          if (!identical(vault, _syncVault) || _disposed) return touched;
+          final pendingMarks = <String>{
+            if (state['epoch'] == page.epoch && state['pendingMarks'] is List)
+              ...(state['pendingMarks'] as List).whereType<String>(),
+            ...page.marks,
+          };
           final legacy = _legacySeen.putIfAbsent(key, () => {});
           final queue = page.next == null
               ? page.changes
                     .where((e) => legacy[e.workId] != e.updatedAt)
                     .take(catchUpBatch)
               : page.changes;
-          for (final entry in queue) {
-            if (!identical(vault, library.library)) return touched;
-            final theirs = await client.progress(
-              target.libraryId,
-              entry.workId,
+          final waiting = <String>{
+            if (state['epoch'] == page.epoch && state['waiting'] is List)
+              ...(state['waiting'] as List).whereType<String>(),
+          };
+          final previous = waiting.toSet();
+          final knownSource = sources
+              .where((s) => s.libraryId == target.libraryId)
+              .firstOrNull;
+          bool known(String id) {
+            final work = library.workById(id);
+            return work != null &&
+                (knownSource == null
+                    ? work.summary.sourceId == FundusDatabase.localSourceId
+                    : work.summary.sourceId == knownSource.id);
+          }
+
+          // A note or rating can change offline without a player event.
+          // Persist its cursor and any unsuccessful IDs in one operation.
+          var localCursor = state['localMarks'] as int? ?? 0;
+          if (page.nextMarks != null) {
+            final local = vault.annotationPage(
+              localCursor,
+              limit: catchUpBatch + 1,
             );
-            if (!identical(vault, library.library)) return touched;
-            final mine = vault.loadProgress(entry.workId);
+            final queued = settings.syncState(_queueKey(vault, peer));
+            for (final row in local.take(catchUpBatch)) {
+              if (known(row.workId) && !queued.containsKey(row.workId)) {
+                pendingMarks.add(row.workId);
+              }
+              localCursor = row.cursor;
+            }
+            if (local.length > catchUpBatch) hasMore = true;
+          }
+          final updates = <String, RemoteProgress?>{
+            for (final id in waiting.where(known).take(catchUpBatch)) id: null,
+            for (final change in queue) change.workId: change.progress,
+          };
+          final focus = focusWork?.call();
+          for (final item in [
+            if (focus != null && updates.containsKey(focus))
+              MapEntry(focus, updates[focus]),
+            ...updates.entries.where((e) => e.key != focus),
+          ]) {
+            if (!identical(vault, _syncVault) || _disposed) return touched;
+            final id = item.key;
+            if (!known(id)) {
+              if (vault.workSummary(id) == null) waiting.add(id);
+              continue;
+            }
+            final theirs =
+                item.value ?? await client.progress(target.libraryId, id);
+            if (!identical(vault, _syncVault) || _disposed) return touched;
+            if (theirs != null &&
+                (id != theirs.workId ||
+                    !vault
+                        .playbackTracks(id)
+                        .any((t) => t.fileId == theirs.fileId))) {
+              waiting.add(id);
+              continue;
+            }
+            waiting.remove(id);
+            final mine = vault.loadProgress(id);
             if (theirs != null &&
                 (mine == null || !theirs.updatedAt.isBefore(mine.updatedAt)) &&
-                (mine == null ||
-                    !_samePosition(mine, theirs) ||
-                    mine.updatedAt != theirs.updatedAt) &&
+                (mine == null || !_samePosition(mine, theirs)) &&
                 _carryOver(vault, peer, mine, theirs)) {
-              touched.add(entry.workId);
+              touched.add(id);
             }
-            if (page.next == null) legacy[entry.workId] = entry.updatedAt;
           }
-          // Commit whole pages. Interrupted pages are retried idempotently.
-          if (page.next != null) _lastPull[key] = page.next!;
+          final outbox = settings.syncState(_queueKey(vault, peer));
+          bool eligible(String id) => known(id) && !outbox.containsKey(id);
+          final knownMarks = pendingMarks
+              .where(eligible)
+              .take(catchUpBatch)
+              .toList();
+          if (knownMarks.isNotEmpty) {
+            final backlog = pendingMarks
+                .where(eligible)
+                .skip(catchUpBatch)
+                .isNotEmpty;
+            final result = await FundusSync(
+              library: vault,
+              client: client,
+              libraryId: target.libraryId,
+              deviceId: settings.deviceKey,
+              deviceName: settings.deviceName,
+              peerName: peer.name,
+              inlineMarks: page.annotations,
+            ).run(workIds: knownMarks, marksOnly: true);
+            if (!identical(vault, _syncVault) || _disposed) return touched;
+            final failed = result.entries
+                .where(
+                  (e) =>
+                      e.decision == SyncDecision.failed ||
+                      e.decision == SyncDecision.skipped,
+                )
+                .map((e) => e.workId)
+                .toSet();
+            if (backlog && failed.length < knownMarks.length) hasMore = true;
+            // Rotate unsuccessful work so it cannot starve the next page.
+            pendingMarks
+              ..removeAll(knownMarks)
+              ..addAll(failed);
+            if (result.pulledMarks > 0) touched.addAll(knownMarks);
+          }
+          if (page.next == null) {
+            for (final change in queue) {
+              legacy[change.workId] = change.updatedAt;
+            }
+          }
+          if (page.next != state['cursor'] ||
+              page.nextMarks != state['marks'] ||
+              localCursor != (state['localMarks'] ?? 0) ||
+              page.epoch != state['epoch'] ||
+              pendingMarks.isNotEmpty ||
+              (state['pendingMarks'] as List? ?? []).isNotEmpty ||
+              !setEquals(previous, waiting) ||
+              DateTime.now().millisecondsSinceEpoch -
+                      (state['contact'] as int? ?? 0) >
+                  60000) {
+            await _saveSyncState(key, {
+              'cursor': page.next,
+              'marks': page.nextMarks,
+              'localMarks': localCursor,
+              'denied': client.accessDenied,
+              'pendingMarks': pendingMarks.toList(),
+              'contact': DateTime.now().millisecondsSinceEpoch,
+              'epoch': page.epoch,
+              'waiting': waiting.toList(),
+            });
+          }
+          if ((waiting.isNotEmpty || pendingMarks.any((id) => !known(id))) &&
+              knownSource != null) {
+            await _refreshMissing(peer);
+          }
+          if (page.more) hasMore = true;
+        }
+      } on FundusRemoteException catch (error) {
+        if (error.statusCode == 401) {
+          final sources = _sources(vault, peer);
+          final ids = sources.isNotEmpty
+              ? sources.map((s) => s.libraryId)
+              : [
+                  peer.libraryId.isEmpty
+                      ? vault.manifest.libraryId
+                      : peer.libraryId,
+                ];
+          for (final id in ids) {
+            final key = 'pull-${_deviceKey(vault, peer)}:$id';
+            await _saveSyncState(key, {
+              ...settings.syncState(key),
+              'denied': true,
+            });
+          }
+          if (!_disposed) notifyListeners();
         }
       } on Object {
         // Ein Gerät, das gerade schläft, ist keine Meldung wert — dies läuft
@@ -709,23 +1065,31 @@ class SyncController extends ChangeNotifier {
     LibraryPlaybackProgress mine,
     RemoteProgress theirs,
   ) =>
-      mine.fileId == theirs.fileId &&
       mine.finished == theirs.finished &&
-      mine.position.kind == theirs.position.kind &&
-      mine.position.elementId == theirs.position.elementId &&
-      (mine.position.numericValue ?? 0) == (theirs.position.numericValue ?? 0);
+      mine.position.withFileId(mine.fileId).syncKey ==
+          theirs.position.withFileId(theirs.fileId).syncKey;
 
-  /// Bis wann von jeder Gegenstelle schon geholt wurde. Nur für diese
-  /// Sitzung: beim Start einmal alles zu prüfen ist billiger, als sich zu
-  /// merken, was man verpasst haben könnte.
-  final Map<String, int> _lastPull = {};
+  String? Function()? focusWork;
+  bool hasMore = false;
+  Future<void> Function(PeerConnection peer)? refreshCatalogue;
+  final _lastRefresh = <String, DateTime>{};
+  Future<void> _refreshMissing(PeerConnection peer) async {
+    final previous = _lastRefresh[peer.serverId];
+    if (previous != null &&
+        DateTime.now().difference(previous) < const Duration(minutes: 2)) {
+      return;
+    }
+    _lastRefresh[peer.serverId] = DateTime.now();
+    await refreshCatalogue?.call(peer);
+  }
+
   final _legacySeen = <String, Map<String, DateTime>>{};
   Future<Set<String>>? _pullInFlight;
 
   Future<SyncReport?> syncAll() async {
     final reports = <SyncReport>[];
     final errors = <String>[];
-    for (final peer in peers) {
+    for (final peer in syncPeers) {
       final report = await syncWith(peer);
       if (report != null) reports.add(report);
       if (_failure != null) errors.add('${peer.name} · $_failure');
@@ -734,6 +1098,7 @@ class SyncController extends ChangeNotifier {
       _failure = errors.join(' · ');
       notifyListeners();
     }
+    if (!_busy && !_disposed) await _flushQueue();
     if (reports.isEmpty) return null;
     return SyncReport.combine([
       ...reports,
@@ -757,16 +1122,39 @@ class SyncController extends ChangeNotifier {
     PeerConnection peer,
     FundusRemoteClient client,
     String libraryId,
+    Set<String> missing,
+    Map<String, ({String? position, String? marks})> signatures,
   ) async {
-    final worth = <String>{
-      ...vault.worksWorthSyncing(),
-      ...await client.worksWorthSyncing(libraryId),
+    final allowed = _sources(
+      vault,
+      peer,
+    ).where((s) => s.libraryId == libraryId).map((s) => s.id).toSet();
+    final known = {
+      for (final e in signatures.entries)
+        if (library.workById(e.key) case final w?
+            when allowed.isEmpty
+                ? w.summary.sourceId == FundusDatabase.localSourceId
+                : allowed.contains(w.summary.sourceId))
+          e.key: e.value,
     };
+    final remote = await client.worksWorthSyncing(libraryId, known: known);
+    final unknown = remote
+        .where(
+          (id) => library.workById(id) == null && vault.workSummary(id) == null,
+        )
+        .toList();
+    if (unknown.isNotEmpty) {
+      await _refreshMissing(peer);
+      missing.addAll(unknown.where((id) => library.workById(id) == null));
+    }
+    final worth = <String>{...vault.worksWorthSyncing(), ...remote};
     // Und davon nur, wofür diese Gegenstelle zuständig ist: eine andere nach
     // den Werken einer dritten zu fragen wäre eine Runde 404er.
     final sources = _sources(vault, peer);
     worth.retainWhere((id) => library.workById(id) != null);
-    if (sources.isEmpty) return worth;
+    if (sources.isEmpty) {
+      return vault.worksInSources(worth, {FundusDatabase.localSourceId});
+    }
     final sourceIds = {
       for (final source in sources)
         if (source.libraryId == libraryId) source.id,

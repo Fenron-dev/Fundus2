@@ -105,7 +105,10 @@ class TextReaderController extends ChangeNotifier {
 
   /// The next speech pieces are anchored to the same text position as the
   /// visual reader. This does not generate audio or advance progress.
-  SpeechTextPlan? speechPlan({int maxCharacters = 400}) {
+  SpeechTextPlan? speechPlan({
+    int maxCharacters = 400,
+    bool groupSentences = true,
+  }) {
     final chapter = currentChapter;
     final volume = currentVolume;
     if (!_open || chapter == null || volume == null) return null;
@@ -114,6 +117,7 @@ class TextReaderController extends ChangeNotifier {
       fileId: volume.fileId,
       chapterId: chapter.id,
       at: _position(),
+      groupSentences: groupSentences,
       maxCharacters: maxCharacters,
     );
   }
@@ -286,7 +290,9 @@ class TextReaderController extends ChangeNotifier {
   /// and kept. [cache] is set while such a library is open and null
   /// otherwise, which is the difference between "fetch it" and "there is
   /// nothing to fetch it from".
-  Future<String> _pathFor(LibraryPlaybackTrack volume) async {
+  int _loadGeneration = 0;
+
+  Future<String> _pathFor(LibraryPlaybackTrack volume, int generation) async {
     if (!volume.isRemote) return volume.absolutePath;
     final cache = cacheForSource?.call(volume.sourceId);
     if (cache == null) {
@@ -301,13 +307,16 @@ class TextReaderController extends ChangeNotifier {
       return await cache.fileFor(
         volume,
         onProgress: (fraction) {
+          if (generation != _loadGeneration) return;
           _fetching = fraction;
           notifyListeners();
         },
       );
     } finally {
-      _fetching = null;
-      notifyListeners();
+      if (generation == _loadGeneration) {
+        _fetching = null;
+        notifyListeners();
+      }
     }
   }
 
@@ -317,6 +326,9 @@ class TextReaderController extends ChangeNotifier {
     String? startAt,
     String? chapterId,
   }) async {
+    final generation = ++_loadGeneration;
+    _saveTimer?.cancel();
+    _fetching = null;
     _failure = null;
     _library = library;
     _work = work;
@@ -346,7 +358,9 @@ class TextReaderController extends ChangeNotifier {
         return;
       }
 
-      _profile = await library.loadTextProfile(workId: work.id);
+      final profile = await library.loadTextProfile(workId: work.id);
+      if (generation != _loadGeneration) return;
+      _profile = profile;
       final annotations = library.loadAnnotations(work.id);
       _bookmarks = annotations.bookmarks;
       _highlights = annotations.highlights;
@@ -379,6 +393,7 @@ class TextReaderController extends ChangeNotifier {
         strictChapter: chapterId != null,
       );
     } on Object catch (error) {
+      if (generation != _loadGeneration) return;
       _failure = error.toString();
       _busy = false;
       notifyListeners();
@@ -402,6 +417,8 @@ class TextReaderController extends ChangeNotifier {
     MediaPosition? at,
     bool strictChapter = false,
   }) async {
+    final generation = ++_loadGeneration;
+    _fetching = null;
     _busy = true;
     _failure = null;
     _chapters = const [];
@@ -411,10 +428,13 @@ class TextReaderController extends ChangeNotifier {
     });
     try {
       final volume = _volumes[index];
-      final path = await _pathFor(volume);
+      final path = await _pathFor(volume, generation);
+      if (generation != _loadGeneration) return;
       span.step('fetched');
       final source = _openSource(path, volume.title);
-      _chapters = await source.chapters();
+      final chapters = await source.chapters();
+      if (generation != _loadGeneration) return;
+      _chapters = chapters;
       span.step('parsed', {'chapters': _chapters.length});
       _volumeIndex = index;
       if (_chapters.isEmpty) {
@@ -438,6 +458,7 @@ class TextReaderController extends ChangeNotifier {
       _jump++;
       span.done();
     } on Object catch (error) {
+      if (generation != _loadGeneration) return;
       span.failed(error);
       _failure = error.toString();
       _chapters = const [];
@@ -805,6 +826,9 @@ class TextReaderController extends ChangeNotifier {
   }
 
   void close() {
+    _loadGeneration++;
+    _fetching = null;
+    _busy = false;
     saveProgress(checkpoint: true);
     _saveTimer?.cancel();
     _open = false;
@@ -813,6 +837,7 @@ class TextReaderController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _loadGeneration++;
     saveProgress(checkpoint: true);
     _saveTimer?.cancel();
     super.dispose();

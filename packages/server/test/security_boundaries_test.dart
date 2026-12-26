@@ -13,6 +13,7 @@ void main() {
   late LibraryWorkSummary hidden;
   late FundusLibraryRegistry registry;
   late Handler handler;
+  late FundusPairingAuthority authority;
   setUp(() async {
     root = await Directory.systemTemp.createTemp('fundus-boundaries-');
     final docs = Directory('${root.path}/Documents')..createSync();
@@ -29,7 +30,7 @@ void main() {
       contentSensitivity: 'adult_explicit',
     );
     registry = FundusLibraryRegistry()..register(library, name: 'Test');
-    final authority = FundusPairingAuthority(
+    authority = FundusPairingAuthority(
       devices: [
         FundusPairedDevice(
           id: 'restricted',
@@ -69,6 +70,129 @@ void main() {
     ),
   );
 
+  test('restricted pages do not advance for protected activity', () async {
+    library.saveProgress(
+      workId: hidden.id,
+      fileId: library.playbackTracks(hidden.id).single.fileId,
+      position: const Duration(seconds: 9),
+    );
+    await library.saveWorkNote(hidden.id, 'Private');
+    final response = await request(
+      'GET',
+      'progress?after_revision=0&after_marks=0&inline=1',
+    );
+    final page = jsonDecode(await response.readAsString());
+    expect(page['changed'], isEmpty);
+    expect(page['changed_marks'], isEmpty);
+    expect(page['next_revision'], 0);
+    expect(page['next_marks'], 0);
+    expect(page['more'], isFalse);
+    expect(
+      library.progressPage(0, includeProtected: true).single.workId,
+      hidden.id,
+    );
+    expect(
+      library.annotationPage(0, includeProtected: true).single.workId,
+      hidden.id,
+    );
+  });
+
+  test(
+    'guest can read only selected media, no personal data, no changes or control',
+    () async {
+      final id = library.manifest.libraryId;
+      final invite = authority.begin(
+        guest: GuestGrant(id, {visible.id, hidden.id}, null),
+      );
+      final result = await authority.claim(
+        nonce: invite.nonce,
+        pin: invite.pin,
+        deviceId: 'restricted',
+        deviceName: 'Gast',
+      );
+      final file = library.playbackTracks(visible.id).single.fileId;
+      final other = library.playbackTracks(hidden.id).single.fileId;
+      library.saveProgress(
+        workId: visible.id,
+        fileId: file,
+        position: Duration(seconds: 1),
+      );
+      expect(authority.devices.single.id, 'restricted');
+      expect(authority.authorize('limited'), isTrue);
+      Future<Response> guest(String path, {String method = 'GET'}) async =>
+          handler(
+            Request(
+              method,
+              Uri.parse('https://localhost/v1/$path'),
+              headers: {'authorization': 'Bearer ${result.token}'},
+            ),
+          );
+      final path = 'libraries/$id';
+      final rows =
+          jsonDecode(
+                await (await guest('$path/catalogue')).readAsString(),
+              )['works']
+              as List;
+      expect(rows.single['id'], visible.id);
+      expect(rows.single.containsKey('progress'), false);
+      expect(
+        await (await guest('libraries')).readAsString(),
+        contains('"work_count":1'),
+      );
+      expect((await guest('$path/files/$file/content')).statusCode, 200);
+      expect((await guest('$path/files/$other/content')).statusCode, 404);
+      for (final uri in [
+        'progress',
+        'annotations/${visible.id}',
+        'sync-index',
+        'playlists',
+        'playback-session',
+      ]) {
+        expect((await guest('$path/$uri')).statusCode, 403);
+      }
+      expect(
+        (await guest('$path/progress/${visible.id}', method: 'PUT')).statusCode,
+        403,
+      );
+      expect((await guest('remote/state')).statusCode, 403);
+      expect((await guest('tts/model')).statusCode, 403);
+      final open = await guest('$path/files/$file/content');
+      await authority.revoke(result.device.id);
+      expect(await open.read().toList(), isEmpty);
+      expect((await guest('libraries')).statusCode, 401);
+      final expired = authority.begin(
+        guest: GuestGrant(id, {visible.id}, DateTime.utc(2000)),
+      );
+      await expectLater(
+        authority.claim(
+          nonce: expired.nonce,
+          pin: expired.pin,
+          deviceId: 'phone',
+          deviceName: 'Gast',
+        ),
+        throwsA(isA<FundusPairingException>()),
+      );
+    },
+  );
+
+  test('a change hint stays unchanged for hidden annotations', () async {
+    Future<String> hint() async {
+      final r = await handler(
+        Request(
+          'GET',
+          Uri.parse('https://localhost/v1/capabilities?hint=1'),
+          headers: {'authorization': 'Bearer limited'},
+        ),
+      );
+      return jsonDecode(await r.readAsString())['change_hint'] as String;
+    }
+
+    final before = await hint();
+    await library.saveWorkNote(hidden.id, 'Private');
+    expect(await hint(), before);
+    await library.saveWorkNote(visible.id, 'Neu');
+    expect(await hint(), isNot(before));
+  });
   test(
     'a visible URL cannot delete another works bookmark or highlight',
     () async {
@@ -133,7 +257,7 @@ void main() {
     }
   });
   test('unrelated nonces do not consume the pairing invitation', () async {
-    final authority = FundusPairingAuthority();
+    authority = FundusPairingAuthority();
     final session = authority.begin();
     for (var i = 0; i < 8; i++) {
       await expectLater(

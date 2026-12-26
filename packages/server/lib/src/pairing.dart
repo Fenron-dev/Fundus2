@@ -95,12 +95,23 @@ final class FundusPairedDevice {
   }
 }
 
+final class GuestGrant {
+  GuestGrant(this.libraryId, Set<String> ids, this.until)
+    : workIds = Set.unmodifiable(ids);
+  final String libraryId;
+  final Set<String> workIds;
+  final DateTime? until;
+  bool get expired => until != null && !DateTime.now().isBefore(until!);
+}
+
 final class FundusPairingSession {
   const FundusPairingSession({
     required this.nonce,
     required this.pin,
     required this.expiresAt,
+    this.guest,
   });
+  final GuestGrant? guest;
 
   final String nonce;
   final String pin;
@@ -173,8 +184,27 @@ final class FundusPairingAuthority {
     return session;
   }
 
-  FundusPairingSession begin({Duration lifetime = const Duration(minutes: 5)}) {
+  // An invitation creates an independent principal, never an update to a
+  // paired owner. Guest grants and token digests only live in memory.
+  final _guests =
+      <(String, String), ({FundusPairedDevice device, GuestGrant grant})>{};
+  List<({FundusPairedDevice device, GuestGrant grant})> get guests {
+    _guests.removeWhere((_, g) => g.grant.expired);
+    return _guests.values.toList();
+  }
+
+  void endGuests() => _guests.clear();
+  GuestGrant? guestFor(String? id) {
+    if (id == null) return null;
+    return guests.where((g) => g.device.id == id).firstOrNull?.grant;
+  }
+
+  FundusPairingSession begin({
+    Duration lifetime = const Duration(minutes: 5),
+    GuestGrant? guest,
+  }) {
     final session = FundusPairingSession(
+      guest: guest,
       nonce: _randomValue(18),
       pin: List.generate(6, (_) => _random.nextInt(10)).join(),
       expiresAt: DateTime.now().add(lifetime),
@@ -231,6 +261,25 @@ final class FundusPairingAuthority {
     }
     final token = _randomValue(32);
     final now = DateTime.now().toUtc();
+    if (session.guest case final guest?) {
+      if (guest.expired || guest.workIds.isEmpty || guest.libraryId.isEmpty) {
+        cancel();
+        throw const FundusPairingException(FundusPairingFailure.expired);
+      }
+      final credential = 'guest.$token';
+      final device = FundusPairedDevice(
+        id: 'guest-${_randomValue(16)}',
+        name: normalizedName,
+        tokenHash: tokenDigest(credential),
+        pairedAt: now,
+        lastSeenAt: now,
+        allowedLibraryIds: {guest.libraryId},
+      );
+      _guests[(device.id, device.tokenHash)] = (device: device, grant: guest);
+      cancel();
+      onPaired?.call(device);
+      return FundusPairingResult(device: device, token: credential);
+    }
     // Ein Gerät, das sich erneut koppelt, ist dasselbe Gerät. Seine
     // Bibliotheks-Allowlist ist eine Einschränkung, die jemand gesetzt hat —
     // sie hier wegzulassen hieße `null`, und `libraryAllowed` liest `null`
@@ -263,6 +312,14 @@ final class FundusPairingAuthority {
   String? authorizeDevice(String? bearerToken) {
     if (bearerToken == null || bearerToken.isEmpty) return null;
     final digest = tokenDigest(bearerToken);
+    if (bearerToken.startsWith('guest.')) {
+      for (final entry in guests) {
+        if (_constantTimeEquals(entry.device.tokenHash, digest)) {
+          return entry.device.id;
+        }
+      }
+      return null;
+    }
     for (final device in _devices.values) {
       if (!_constantTimeEquals(digest, device.tokenHash)) continue;
       _markSeen(device);
@@ -285,6 +342,7 @@ final class FundusPairingAuthority {
   }
 
   Future<void> revoke(String deviceId) async {
+    _guests.removeWhere((key, _) => key.$1 == deviceId);
     if (_devices.remove(deviceId) != null) await _notifyChanged();
   }
 

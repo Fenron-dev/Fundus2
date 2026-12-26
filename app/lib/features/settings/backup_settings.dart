@@ -115,6 +115,26 @@ class _BackupSettingsState extends State<_BackupSettings> {
     }
   }
 
+  Future<void> _probe() async {
+    final selected = await FilePicker.pickFiles(
+      dialogTitle: 'Sicherung zur Probe öffnen',
+    );
+    final path = selected?.files.single.path;
+    if (path == null || !mounted) return;
+    final password = await _passwordDialog(context, restore: true);
+    if (password == null) return;
+    final result = await FundusLibrary.probeBackup(
+      File(path),
+      compareWith: widget.vault.root,
+      password: password.isEmpty ? null : password,
+    );
+    message =
+        'Probe erfolgreich · ${result.works} Werke · ${result.files} Dateiverweise · '
+        '${result.positions} Stände · ${result.notes} Notizen · ${result.bookmarks} Lesezeichen · '
+        '${result.sidecars} Begleitdateien. Medien müssen separat gesichert werden. '
+        '${result.missingMedia == null ? "Kein Vergleich mit der geöffneten Bibliothek möglich." : "${result.missingMedia} Medien fehlen hier oder haben eine andere Größe. Stichprobe von ${result.compared} Werken · ${result.different} Abweichungen bei Titel oder Anzahl der Einträge."}';
+  }
+
   Future<void> _configure() async {
     final scope = FundusScope.of(context);
     final state = scope.settings.backupState(widget.vault.manifest.libraryId);
@@ -290,6 +310,10 @@ class _BackupSettingsState extends State<_BackupSettings> {
           Wrap(
             spacing: FundusSpace.x2,
             children: [
+              OutlinedButton(
+                onPressed: busy ? null : () => _run(_probe),
+                child: const Text('Wiederherstellung testen'),
+              ),
               OutlinedButton(
                 onPressed: busy ? null : () => _run(_configure),
                 child: Text(enabled ? 'Plan ändern' : 'Plan einrichten'),

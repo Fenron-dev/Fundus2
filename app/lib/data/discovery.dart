@@ -57,7 +57,21 @@ class Programme {
       pinned = true;
   int? fromYear, toYear;
   int rotation = 1, startHour = 0;
-  bool shuffled = false;
+  bool shuffled = false, spreadRepeats = false;
+  String fallbackShelf = '';
+  int startMinute = 0;
+  Map<int, String> weekly = {};
+  DateTime? fixedStart(DateTime day) => weekly.containsKey(day.weekday)
+      ? DateTime(day.year, day.month, day.day, startHour, startMinute)
+      : null;
+  DateTime? nextStart(DateTime now) {
+    for (var i = 0; i <= 7; i++) {
+      final at = fixedStart(DateTime(now.year, now.month, now.day + i));
+      if (at != null && at.isAfter(now)) return at;
+    }
+    return null;
+  }
+
   List<String> members = [];
   List<String> saved = [];
   Map<String, String> relations = {};
@@ -86,6 +100,15 @@ class Programme {
       ..rotation = (raw['rotation'] as int? ?? 1).clamp(1, 10)
       ..startHour = (raw['hour'] as int? ?? 0).clamp(0, 23)
       ..shuffled = raw['shuffle'] == true
+      ..spreadRepeats = raw['spread_repeats'] == true
+      ..fallbackShelf = raw['fallback_shelf'] as String? ?? ''
+      ..startMinute = (raw['minute'] as int? ?? 0).clamp(0, 59)
+      ..weekly = {
+        for (final e in (raw['weekly'] as Map? ?? {}).entries)
+          if (int.tryParse('${e.key}') case final int day
+              when day >= 1 && day <= 7 && e.value is String)
+            day: e.value as String,
+      }
       ..members = (raw['members'] as List? ?? []).whereType<String>().toList()
       ..saved = (raw['saved'] as List? ?? []).whereType<String>().toList()
       ..relations = Map<String, String>.from(raw['relations'] as Map? ?? {});
@@ -109,6 +132,10 @@ class Programme {
     'rotation': rotation,
     'hour': startHour,
     'shuffle': shuffled,
+    'spread_repeats': spreadRepeats,
+    'fallback_shelf': fallbackShelf,
+    'minute': startMinute,
+    'weekly': {for (final e in weekly.entries) '${e.key}': e.value},
     'members': members,
     'saved': saved,
     'relations': relations,
@@ -248,7 +275,36 @@ typedef Airing = ({
 });
 
 class ChannelGuide {
-  ChannelGuide(this.programme, Map<String, List<LibraryPlaybackTrack>> tracks) {
+  ChannelGuide(
+    this.programme,
+    Map<String, List<LibraryPlaybackTrack>> tracks, {
+    Map<String, List<LibraryPlaybackTrack>> fallback = const {},
+  }) {
+    final extra =
+        fallback.entries.where((e) => !tracks.containsKey(e.key)).toList()
+          ..sort((a, b) => a.key.compareTo(b.key));
+    final absent =
+        tracks.values
+            .where(
+              (files) =>
+                  files.isEmpty ||
+                  !files.any(
+                    (t) => (t.duration ?? Duration.zero) > Duration.zero,
+                  ),
+            )
+            .length +
+        programme.weekly.values
+            .toSet()
+            .where((id) => !tracks.containsKey(id))
+            .length;
+    final replacements = extra
+        .where(
+          (e) =>
+              e.value.any((t) => (t.duration ?? Duration.zero) > Duration.zero),
+        )
+        .take(max(absent, tracks.isEmpty ? 1 : 0));
+    tracks = {...tracks, for (final e in replacements) e.key: e.value};
+    substitutes = replacements.map((e) => e.key).toSet();
     final ids = tracks.keys.toList()..sort();
     if (programme.shuffled) ids.shuffle(Random(_stableSeed(programme.id)));
     final queues = <String, List<LibraryPlaybackTrack>>{};
@@ -258,6 +314,27 @@ class ChannelGuide {
           .toList();
       skipped += tracks[id]!.length - files.length;
       if (files.isNotEmpty) queues[id] = files;
+    }
+    if (programme.spreadRepeats && queues.isNotEmpty) {
+      // Distribute each series through one cycle, preserving episode order.
+      final ranked =
+          <({double phase, String id, LibraryPlaybackTrack track})>[];
+      for (final entry in queues.entries) {
+        for (final (i, t) in entry.value.indexed) {
+          ranked.add((phase: i / entry.value.length, id: entry.key, track: t));
+        }
+      }
+      final rank = {for (final (i, id) in ids.indexed) id: i};
+      ranked.sort(
+        (a, b) => a.phase == b.phase
+            ? rank[a.id]!.compareTo(rank[b.id]!)
+            : a.phase.compareTo(b.phase),
+      );
+      for (final e in ranked) {
+        _items.add((id: e.id, track: e.track));
+        _total += e.track.duration!.inMilliseconds;
+      }
+      return;
     }
     for (var i = 0; queues.isNotEmpty; i += programme.rotation) {
       for (final id in queues.keys.toList()) {
@@ -273,26 +350,61 @@ class ChannelGuide {
   static int _stableSeed(String id) =>
       id.codeUnits.fold(0, (a, b) => (a * 31 + b) & 0x7fffffff);
   final Programme programme;
+  Set<String> substitutes = {};
   final _items = <({String id, LibraryPlaybackTrack track})>[];
   int _total = 0, skipped = 0;
   List<Airing> guide(DateTime now, {int? count}) {
     if (_total <= 0) return [];
-    final anchor = DateTime(2020, 1, 1, programme.startHour);
-    var elapsed = now.difference(anchor).inMilliseconds % _total;
+    var anchor = DateTime(
+      2020,
+      1,
+      1,
+      programme.startHour,
+      programme.startMinute,
+    );
+    int slot(DateTime start) {
+      final desired = programme.weekly[start.weekday];
+      final index = _items.indexWhere((e) => e.id == desired);
+      if (index >= 0) return index;
+      final alt = _items.indexWhere((e) => substitutes.contains(e.id));
+      return alt >= 0 ? alt : 0;
+    }
+
     var i = 0;
+    if (programme.weekly.isNotEmpty) {
+      for (var d = 0; d <= 7; d++) {
+        final start = programme.fixedStart(
+          DateTime(now.year, now.month, now.day - d),
+        );
+        if (start != null && !start.isAfter(now)) {
+          anchor = start;
+          i = slot(start);
+          break;
+        }
+      }
+    }
+    var elapsed = now.difference(anchor).inMilliseconds % _total;
     while (elapsed >= _items[i].track.duration!.inMilliseconds) {
-      elapsed -= _items[i++].track.duration!.inMilliseconds;
+      elapsed -= _items[i].track.duration!.inMilliseconds;
+      i = (i + 1) % _items.length;
     }
     var start = now.subtract(Duration(milliseconds: elapsed));
     return List.generate(count ?? _items.length, (n) {
-      final entry = _items[(n + i) % _items.length];
+      final entry = _items[i];
       final item = (
         workId: entry.id,
         track: entry.track,
         start: start,
         offset: n == 0 ? Duration(milliseconds: elapsed) : Duration.zero,
       );
+      final next = programme.nextStart(start);
       start = start.add(entry.track.duration!);
+      if (next != null && !next.isAfter(start)) {
+        i = slot(next);
+        start = next;
+      } else {
+        i = (i + 1) % _items.length;
+      }
       return item;
     });
   }

@@ -65,21 +65,7 @@ final class FundusCatalogueMirror {
     // einzige benötigte Antwort; ab dem zweiten Lauf greift der Delta-Index.
     final known = await library.loadMirrorState(sourceId);
     if (known.isEmpty && !library.hasSourceWorks(sourceId)) {
-      final report = await _full();
-      // The server remembers the hashes while producing the full response,
-      // so this follow-up is cheap. Persisting them keeps the next run a true
-      // delta instead of treating the whole catalogue as new again.
-      try {
-        await library.saveMirrorState(
-          sourceId,
-          await client.catalogueIndex(libraryId),
-        );
-      } on FundusRemoteException catch (error) {
-        // Older peers have no index endpoint; their full-catalogue behaviour
-        // remains valid, just without the delta optimisation.
-        if (error.statusCode != 404) rethrow;
-      }
-      return report;
+      return _full();
     }
     // What the other side holds, as a list of state markers: cheap enough to
     // ask every time, and exact — a hash covers the whole record, so nothing
@@ -104,7 +90,7 @@ final class FundusCatalogueMirror {
       // Covers are deliberately fetched in small batches.  An unchanged
       // catalogue still needs another pass when earlier runs stopped at the
       // cover limit; otherwise works after the first batch stay blank forever.
-      if (library.remoteCoverStateUnknown(sourceId)) return _full(index);
+      if (library.remoteCoverStateUnknown(sourceId)) return _full();
       await _covers([
         for (final id in library.missingRemoteCovers(sourceId))
           RemoteWorkRecord(id: id, kind: '', title: '', hasCover: true),
@@ -112,14 +98,21 @@ final class FundusCatalogueMirror {
       await _publicationUpdates();
       return const RemoteMirrorReport(written: 0, removed: 0);
     }
-    if (changed.length > index.length * _fetchAllAbove) return _full(index);
+    if (changed.length > index.length * _fetchAllAbove) return _full();
 
     // Only the works whose state differs, and — because the mirror removes
     // what the other side no longer has — the ones that are still there.
     final works = <RemoteWorkRecord>[];
     for (var start = 0; start < changed.length; start += _batch) {
       final slice = changed.skip(start).take(_batch);
-      works.addAll(await client.catalogue(libraryId, ids: slice));
+      final received = <String, String>{};
+      works.addAll(
+        await client.catalogue(libraryId, ids: slice, receivedHashes: received),
+      );
+      if (received.length != slice.length ||
+          slice.any((id) => received[id] != index[id])) {
+        return _full();
+      }
     }
     final report = await library.applyCatalogue(
       sourceId: sourceId,
@@ -136,14 +129,15 @@ final class FundusCatalogueMirror {
 
   /// Fetches the whole catalogue. The first pass, and the answer whenever
   /// most of it has changed anyway.
-  Future<RemoteMirrorReport> _full([Map<String, String>? index]) async {
-    final works = await client.catalogue(libraryId);
+  Future<RemoteMirrorReport> _full() async {
+    final index = <String, String>{};
+    final works = await client.catalogue(libraryId, receivedHashes: index);
     final report = await library.applyCatalogue(
       sourceId: sourceId,
       works: works,
     );
     await _publicationUpdates();
-    if (index != null) await library.saveMirrorState(sourceId, index);
+    await library.saveMirrorState(sourceId, index);
     await _covers(works);
     return report;
   }

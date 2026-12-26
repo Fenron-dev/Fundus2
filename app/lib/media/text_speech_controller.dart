@@ -62,6 +62,10 @@ final class TextSpeechController extends ChangeNotifier {
   bool _pauseRequested = false;
   Completer<void>? _resumeGate;
   SpeechAudioBuffer? _buffer;
+  String? get currentSentence =>
+      _state == TextSpeechState.playing || _state == TextSpeechState.paused
+      ? _buffer?.currentSentence?.text
+      : null;
   ({
     String directory,
     String? workOverride,
@@ -333,6 +337,8 @@ final class TextSpeechController extends ChangeNotifier {
     double rate = 1,
     String? voicesDirectory,
     Set<String> rules = const {},
+    String? passage,
+    Map<String, String> pronunciations = const {},
   }) async {
     final work =
         reader.work ??
@@ -362,18 +368,20 @@ final class TextSpeechController extends ChangeNotifier {
       if (token != _runId) return;
       _state = TextSpeechState.synthesizing;
       notifyListeners();
-      final text = switch (language) {
-        SpeechLanguage.english =>
-          'This is a short voice sample. Your English novel will be read aloud from your current position.',
-        SpeechLanguage.german =>
-          'Dies ist eine kurze Hörprobe. Dein Buch wird an deiner aktuellen Lesestelle vorgelesen.',
-        SpeechLanguage.french =>
-          'Ceci est un court échantillon vocal. Votre livre sera lu à partir de votre position actuelle.',
-        SpeechLanguage.spanish =>
-          'Esta es una breve muestra de voz. Tu libro se leerá desde tu posición actual.',
-        SpeechLanguage.portuguese =>
-          'Esta é uma pequena amostra de voz. O livro será lido a partir da sua posição atual.',
-      };
+      final text = passage != null && passage.trim().isNotEmpty
+          ? String.fromCharCodes(passage.runes.take(400))
+          : switch (language) {
+              SpeechLanguage.english =>
+                'This is a short voice sample. Your English novel will be read aloud from your current position.',
+              SpeechLanguage.german =>
+                'Dies ist eine kurze Hörprobe. Dein Buch wird an deiner aktuellen Lesestelle vorgelesen.',
+              SpeechLanguage.french =>
+                'Ceci est un court échantillon vocal. Votre livre sera lu à partir de votre position actuelle.',
+              SpeechLanguage.spanish =>
+                'Esta es una breve muestra de voz. Tu libro se leerá desde tu posición actual.',
+              SpeechLanguage.portuguese =>
+                'Esta é uma pequena amostra de voz. O livro será lido a partir da sua posição atual.',
+            };
       final position = MediaPosition(
         kind: MediaPositionKind.epubCfi,
         numericValue: 0,
@@ -390,7 +398,7 @@ final class TextSpeechController extends ChangeNotifier {
       final audio = await _engine!.synthesize(
         SpeechTextTransform.apply(
           segment,
-          const {},
+          pronunciations,
           rules: rules,
           language: SpeechLanguageResolver.code(language),
         ),
@@ -399,8 +407,10 @@ final class TextSpeechController extends ChangeNotifier {
       );
       if (token != _runId) return;
       final temp = await _tempDirectory();
+      if (token != _runId) return;
       file = File('${temp.path}/fundus-speech-preview-${++_runIdCounter}.wav');
       await file.writeAsBytes(audio.wav, flush: true);
+      if (token != _runId) return;
       _state = TextSpeechState.playing;
       notifyListeners();
       await player.playSpeechFile(
@@ -450,6 +460,8 @@ final class TextSpeechController extends ChangeNotifier {
     SpeechLanguage.portuguese => 'Portugiesisch',
   };
 
+  int _engineGeneration = 0;
+
   Future<void> _ensureEngine(
     String directory,
     SpeechLanguage language, {
@@ -457,6 +469,7 @@ final class TextSpeechController extends ChangeNotifier {
   }) async {
     final key =
         '$directory|${SpeechLanguageResolver.code(language)}|$voicesDirectory';
+    final generation = ++_engineGeneration;
     if (_engine != null && _engineKey == key) return;
     if (isActive &&
         _engineKey != null &&
@@ -471,15 +484,21 @@ final class TextSpeechController extends ChangeNotifier {
       await PhononModelStore.verifyIntegrity(directory);
       _verifiedModelDirectories.add(directory);
     }
-    await _engine?.dispose();
-    _engine = voicesDirectory == null
+    final next = voicesDirectory == null
         ? await _engineFactory(directory, language)
         : await PhononNativeEngine.open(
             modelDirectory: directory,
             language: language,
             voicesDirectory: voicesDirectory,
           );
+    if (generation != _engineGeneration) {
+      await next.dispose();
+      throw StateError('Modellwechsel abgebrochen.');
+    }
+    final previous = _engine;
+    _engine = next;
     _engineKey = key;
+    if (!identical(previous, next)) await previous?.dispose();
   }
 
   Future<void> _read(
@@ -499,7 +518,10 @@ final class TextSpeechController extends ChangeNotifier {
     while (token == _runId && reader.isOpen) {
       await _waitUntilResumed(token);
       if (token != _runId || !reader.isOpen) return;
-      final plan = reader.speechPlan(maxCharacters: maxCharacters);
+      final plan = reader.speechPlan(
+        maxCharacters: maxCharacters,
+        groupSentences: false,
+      );
       if (plan == null) return;
       final segments = plan.segments;
       final segment = segments.isEmpty ? null : segments.first;
@@ -604,7 +626,9 @@ final class TextSpeechController extends ChangeNotifier {
           }
           // A playing flag is not proof that sound was heard. Never move the
           // shared reading position from a wall clock or from downloaded PCM.
-          commit(buffer.heardUntil(reported));
+          final heard = buffer.heardUntil(reported);
+          commit(heard);
+          if (heard.isNotEmpty && token == _runId) notifyListeners();
         }
 
         progressListener = updateProgress;
@@ -878,6 +902,7 @@ final class TextSpeechController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _engineGeneration++;
     reader.removeListener(_readerChanged);
     player.removeListener(_playerChanged);
     player.stopSpeechForSleepTimer = null;
